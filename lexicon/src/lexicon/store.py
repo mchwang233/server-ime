@@ -26,6 +26,7 @@ from .records import (
 
 SCHEMA_RE = re.compile(r"ime-lexicon-user/(\d+)\Z")
 DEDUPE_WINDOW = 256
+MISMATCH_BACKUPS = 3  # meta.json copies kept by heal (meta.json.mismatch-*)
 PRIVATE_PURPOSES = {"password", "pin", "secret", "credential", "private"}
 
 
@@ -50,8 +51,16 @@ def _check_flag(value, name):
 
 
 class UserStore:
-    def __init__(self, root, *, create=False, base_manifest=None, clock=utcnow):
+    def __init__(self, root, *, create=False, base_manifest=None, clock=utcnow, heal=False):
+        """heal=True: when meta.json disagrees with a readable words.jsonl, trust
+        words.jsonl (it is always written first, so it is the newer of the two
+        after an interrupted write), keep working and fix meta.json on disk at
+        the next opportunity (see persist_heal).  heal=False keeps raising
+        store_corrupt, for callers that must see the damage."""
         self.root = Path(root).resolve()
+        self.heal = heal
+        self.healed_from = None  # details of the last meta.json mismatch adopted in memory
+        self.heal_count = 0
         self.meta_path = self.root / "meta.json"
         self.words_path = self.root / "words.jsonl"
         self.lock_path = self.root / "lock"
@@ -120,24 +129,75 @@ class UserStore:
             entries[key] = entry
         return entries
 
-    def _check_loaded(self):
-        if not isinstance(self.meta.get("revision"), int) or self.meta["revision"] < 0:
-            raise LexiconError("store_corrupt", "invalid revision")
+    def _meta_mismatch(self):
+        """How meta.json disagrees with the loaded words.jsonl, or None."""
         recorded = self.meta.get("files", {}).get("words.jsonl", {}).get("sha256")
         actual = sha256_file(self.words_path) if self.words_path.is_file() else None
         if recorded and actual != recorded:
-            raise LexiconError(
-                "store_corrupt",
-                "words.jsonl does not match the hash recorded in meta.json",
-                {"recorded": recorded, "actual": actual},
-            )
+            return {"reason": "hash", "message": "words.jsonl does not match the hash recorded in meta.json",
+                    "recorded": recorded, "actual": actual}
         counts = self._counts()
         if self.meta.get("counts") != counts:
-            raise LexiconError(
-                "store_corrupt",
-                "meta counts differ from words.jsonl; run verify/repair",
-                {"recorded": self.meta.get("counts"), "actual": counts},
-            )
+            return {"reason": "counts", "message": "meta counts differ from words.jsonl; run verify/repair",
+                    "recorded": self.meta.get("counts"), "actual": counts}
+        return None
+
+    def _corrected_meta(self):
+        meta = dict(self.meta)
+        meta["counts"] = self._counts()
+        meta["files"] = {"words.jsonl": {"sha256": sha256_file(self.words_path),
+                                          "bytes": self.words_path.stat().st_size}}
+        return meta
+
+    def _check_loaded(self):
+        if not isinstance(self.meta.get("revision"), int) or self.meta["revision"] < 0:
+            raise LexiconError("store_corrupt", "invalid revision")
+        mismatch = self._meta_mismatch()
+        if not mismatch:
+            return
+        if not self.heal:
+            details = {key: value for key, value in mismatch.items() if key in ("recorded", "actual")}
+            raise LexiconError("store_corrupt", mismatch["message"], details)
+        # words.jsonl parsed and validated entry by entry (_load_words); only the
+        # summary in meta.json is stale.  Adopt words.jsonl in memory.
+        self.meta = self._corrected_meta()
+        if not self.healed_from:
+            self.heal_count += 1
+        self.healed_from = mismatch
+
+    def persist_heal(self):
+        """Write the meta.json adopted in memory back to disk.
+
+        Returns True when the store on disk is consistent afterwards, False when
+        another process holds the lock (the caller simply tries again later).
+        The previous meta.json is kept as meta.json.mismatch-<time>."""
+        if not self.healed_from:
+            return True
+        try:
+            with self.lock(exclusive=True):
+                self.healed_from = None
+                self.reload()
+                mismatch = self.healed_from
+                if not mismatch:
+                    return True  # another writer fixed it meanwhile
+                stamp = re.sub(r"[^0-9A-Za-z]", "", self._clock())
+                shutil.copy2(self.meta_path, self.root / f"meta.json.mismatch-{stamp}")
+                for old in sorted(self.root.glob("meta.json.mismatch-*"))[:-MISMATCH_BACKUPS]:
+                    old.unlink()
+                meta = dict(self.meta)
+                meta["revision"] = int(meta["revision"]) + 1
+                meta["updated_at"] = self._clock()
+                meta["last_action"] = {"action": "auto_repair", "at": meta["updated_at"]}
+                write_json_atomic(self.meta_path, meta)
+                self.meta, self.healed_from = meta, None
+                self._audit("auto_repair", {"reason": mismatch["reason"],
+                                            "recorded": mismatch.get("recorded"),
+                                            "actual": mismatch.get("actual")})
+                return True
+        except LexiconError as exc:
+            if exc.code == "store_locked":
+                return False
+            raise
 
     def _counts(self):
         counts = {"base": 0, "learned": 0, "custom": 0, "total": len(self.entries)}
@@ -192,6 +252,9 @@ class UserStore:
         write_jsonl_atomic(self.words_path, rows)
         write_json_atomic(self.meta_path, meta)
         self.meta, self.entries = meta, entries
+        if self.healed_from:
+            self._audit("auto_repair", {"reason": self.healed_from["reason"], "by": "write"})
+            self.healed_from = None
         return meta["revision"]
 
     def _audit(self, action, details=None):
@@ -401,10 +464,13 @@ class UserStore:
     def snapshot(self):
         with self.lock(exclusive=False):
             self.reload()
-            return {
+            result = {
                 "meta": copy.deepcopy(self.meta),
                 "entries": copy.deepcopy([self.entries[key] for key in sorted(self.entries)]),
             }
+        if self.healed_from:
+            self.persist_heal()  # outside the shared lock, which it must upgrade
+        return result
 
     def replace_entries(self, entries, *, action="import"):
         validated = {}
@@ -461,6 +527,10 @@ class UserStore:
             _major(self.meta.get("schema"))
         except LexiconError as exc:
             issues.append({"code": exc.code, "message": exc.message})
+        if self.healed_from:
+            issues.append({"code": "store_corrupt", "message": self.healed_from["message"] + " (run repair)",
+                           "details": {key: value for key, value in self.healed_from.items()
+                                       if key in ("recorded", "actual")}})
         try:
             actual = sha256_file(self.words_path)
             recorded = self.meta.get("files", {}).get("words.jsonl", {}).get("sha256")
@@ -508,11 +578,8 @@ class UserStore:
         }
 
     def repair(self, *, apply=False):
-        counts = self._counts()
-        meta = dict(self.meta)
-        meta["counts"] = counts
-        meta["files"] = {"words.jsonl": {"sha256": sha256_file(self.words_path),
-                                          "bytes": self.words_path.stat().st_size}}
+        meta = self._corrected_meta()
+        counts = meta["counts"]
         if apply:
             with self.lock(exclusive=True):
                 self.reload()

@@ -23,6 +23,8 @@ def main():
     mode.add_argument("--manifest", metavar="PATH", help="generate a manifest only; never installs it")
     parser.add_argument("--engine-name", default="server-ime-test")
     args = parser.parse_args()
+    from .events import configure
+    configure()
     backend = "server_ime.deterministic:create_session" if args.test_backend else args.backend
     if args.manifest:
         import shlex

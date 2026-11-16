@@ -41,8 +41,10 @@ def fail(exc):
     return emit(exc.to_dict(), EXIT.get(exc.code, 1))
 
 
-def store_from(args, create=False):
-    return UserStore(args.data_dir or default_data_dir(), create=create, base_manifest=BASE_MANIFEST)
+def store_from(args, create=False, heal=False):
+    # verify must be able to open a store whose meta.json is stale to report it,
+    # and repair to fix it; both opt into reading it as words.jsonl says.
+    return UserStore(args.data_dir or default_data_dir(), create=create, base_manifest=BASE_MANIFEST, heal=heal)
 
 
 def build_parser():
@@ -147,10 +149,10 @@ def main(argv=None):
         if args.command == "status":
             return emit(store_from(args).status())
         if args.command == "verify":
-            result = store_from(args).verify()
+            result = store_from(args, heal=True).verify()
             return emit(result, 0 if result["ok"] else 5)
         if args.command == "repair":
-            return emit(store_from(args).repair(apply=args.yes))
+            return emit(store_from(args, heal=True).repair(apply=args.yes))
         if args.command == "learning":
             store = store_from(args)
             if args.action == "status":

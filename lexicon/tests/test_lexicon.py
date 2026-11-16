@@ -213,6 +213,46 @@ class StoreTests(TempCase):
             UserStore(store.root)
         self.assertEqual(caught.exception.code, "store_corrupt")
 
+    def interrupted_write(self, store):
+        """words.jsonl replaced, process gone before meta.json (disk full, kill)."""
+        from lexicon import store as store_module
+        original = store_module.write_json_atomic
+
+        def fail(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+        store_module.write_json_atomic = fail
+        try:
+            with self.assertRaises(OSError):
+                store.record_commit("中文", "zhong'wen")
+        finally:
+            store_module.write_json_atomic = original
+
+    def test_interrupted_write_heals_from_words(self):
+        store = self.store()
+        store.set_learning(True)
+        store.record_commit("你好", "ni'hao")
+        self.interrupted_write(store)
+        with self.assertRaises(LexiconError) as caught:
+            UserStore(store.root)  # strict readers still see the damage
+        self.assertEqual(caught.exception.code, "store_corrupt")
+        healed = UserStore(store.root, heal=True)
+        self.assertFalse(healed.verify()["ok"])  # reported until written back
+        entries = healed.snapshot()["entries"]  # snapshot writes meta.json back
+        self.assertEqual(sorted(row["text"] for row in entries), ["中文", "你好"])
+        self.assertTrue(UserStore(store.root).verify()["ok"])
+        self.assertEqual(len(list(store.root.glob("meta.json.mismatch-*"))), 1)
+        audit = [json.loads(line)["action"] for line in store.audit_path.read_text().splitlines()]
+        self.assertIn("auto_repair", audit)
+
+    def test_write_after_interruption_fixes_meta(self):
+        store = self.store()
+        store.set_learning(True)
+        self.interrupted_write(store)
+        healed = UserStore(store.root, heal=True)
+        healed.record_commit("你好", "ni'hao")
+        self.assertTrue(UserStore(store.root).verify()["ok"])
+        self.assertEqual(len(UserStore(store.root).entries), 2)
+
     def test_lock_blocks_second_writer(self):
         store = self.store()
         script = (

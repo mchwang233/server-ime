@@ -2,9 +2,11 @@
 from copy import deepcopy
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
+import logging
 import re
 import shutil
 import tempfile
+import time
 import uuid
 
 from .native import Native, NATIVE_LOCK
@@ -19,6 +21,18 @@ API_VERSION = "1.0"
 COMPONENT_VERSION = "0.4.0"
 MAX_INPUT = 128
 REPAIR_LIMIT = 24  # letters; longer unfinished input is decoded as typed (libime)
+STORE_RETRY = 5.0  # seconds between attempts to read a personal store that failed
+
+# Events only: codes and exception class names, never input, candidates or entries.
+LOG = logging.getLogger("server_ime.engine")
+
+
+def _token(value):
+    return re.sub(r"[^A-Za-z0-9_.-]", "", str(value))[:48] or "-"
+
+
+def log_event(event, **fields):
+    LOG.warning(" ".join([event] + [f"{key}={_token(value)}" for key, value in fields.items()]))
 
 
 class EngineError(ValueError):
@@ -111,6 +125,12 @@ class Engine:
         self._native_snapshot = None
         self._store = None
         self._store_stamp = None
+        # Personal store degradation: when it cannot be opened or read, keep
+        # converting with what is loaded (at worst the base lexicon) and retry.
+        self._store_root = None
+        self._store_error = None      # error code while degraded
+        self._store_failed_at = None  # monotonic time of the last failure
+        self._store_heals = 0
         self._personal = []
         self._personal_index = {}
         self._lexicon_generation = 0
@@ -139,7 +159,11 @@ class Engine:
             try:
                 self._base, self.base_identity = lexicon.base_entries(base_lexicon)
                 if user_data_dir is not None:
-                    self._store = lexicon.UserStore(user_data_dir, create=True)
+                    self._store_root = Path(user_data_dir)
+                    try:
+                        self._open_store()
+                    except (lexicon.LexiconError, OSError, ValueError) as exc:
+                        self._store_failed(exc)
                 if user_dir is not None:
                     # libpinyin check_format can delete incompatible user files:
                     # copy a trusted matching native table, never initialize on originals.
@@ -205,7 +229,8 @@ class Engine:
                 raise EngineError("session_exists", sid)
             if len(self._sessions) >= 64:
                 raise EngineError("session_limit", "at most 64 sessions per engine")
-            self._set_learning(settings.learning, explicit=config is not None and "learning" in config)
+            self._set_learning(settings.learning, explicit=config is not None and "learning" in config,
+                               strict=False)
             self._sync_store()
             session = Session(self, sid, settings)
             self._sessions[sid] = session
@@ -249,13 +274,42 @@ class Engine:
             raise
         return context
 
-    def _sync_store(self, force=False):
+    def _open_store(self):
+        self._store = lexicon.UserStore(self._store_root, create=True, heal=True)
+        self._store_stamp = None
+
+    def _store_failed(self, exc):
+        code = getattr(exc, "code", None) or type(exc).__name__
+        if code != self._store_error:
+            log_event("store_unavailable", code=code, type=type(exc).__name__,
+                      using="personal" if self._personal_context else "base")
+        self._store_error, self._store_failed_at = code, time.monotonic()
+
+    def _sync_store(self, force=False, strict=False):
+        """Load personal entries changed on disk.
+
+        strict=False (typing): a store that cannot be read is logged and left
+        as it was loaded; the session keeps converting and the read is retried
+        after STORE_RETRY seconds.  strict=True (explicit user actions) raises.
+        """
+        if (not strict and not force and self._store_failed_at is not None
+                and time.monotonic() - self._store_failed_at < STORE_RETRY):
+            return
         try:
-            return self._sync_store_impl(force)
+            if self._store is None and self._store_root is not None:
+                self._open_store()
+                force = True
+            self._sync_store_impl(force)
         except (lexicon.LexiconError, OSError, ValueError) as exc:
+            self._store_failed(exc)
+            if not strict:
+                return
             if isinstance(exc, EngineError):
                 raise
             raise EngineError(getattr(exc, "code", "lexicon_error"), str(exc)) from exc
+        if self._store_error:
+            log_event("store_recovered", after=self._store_error)
+            self._store_error = self._store_failed_at = None
 
     def _sync_store_impl(self, force=False):
         personal = self._personal
@@ -265,7 +319,11 @@ class Engine:
             stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if not force and stamp == self._store_stamp:
                 return
+            heals = self._store_heals
             personal = self._store.snapshot()["entries"]
+            if self._store.heal_count != heals:
+                self._store_heals = self._store.heal_count
+                log_event("store_healed", pending="yes" if self._store.healed_from else "no")
         elif not force:
             return
         if personal == self._personal and not force:
@@ -289,19 +347,29 @@ class Engine:
             if old:
                 self._native.fini(old)
 
-    def _set_learning(self, enabled, explicit=True):
+    def _set_learning(self, enabled, explicit=True, strict=True):
         if not explicit:
             return
         if not self._store:
+            if self._store_root is not None:
+                # Configured but unreadable: a new input context still opens.
+                if strict and enabled:
+                    raise EngineError(self._store_error or "storage_error", "personal store is unavailable")
+                return
             if enabled:
                 raise EngineError("learning_unavailable", "learning requires explicit user_data_dir")
             return
         try:
             with self._store.lock(exclusive=False):
                 self._store.reload()
+            if self._store.healed_from:
+                self._store.persist_heal()
             if self._store.learning_enabled != enabled:
                 self._store.set_learning(enabled, reason="engine configuration", actor="engine")
         except (lexicon.LexiconError, OSError) as exc:
+            if not strict:
+                self._store_failed(exc)
+                return
             raise EngineError(getattr(exc, "code", "storage_error"), str(exc)) from exc
 
     def learning_status(self):
@@ -310,6 +378,7 @@ class Engine:
                 raise EngineError("closed", "engine is closed")
             self._sync_store()
             return {"available": self._store is not None,
+                    "store_error": self._store_error,
                     "enabled": bool(self._store and self._store.learning_enabled),
                     "entries": len(self._personal), "generation": self._lexicon_generation}
 
@@ -318,7 +387,7 @@ class Engine:
             if not self._context:
                 raise EngineError("closed", "engine is closed")
             try:
-                self._sync_store(force=True)
+                self._sync_store(force=True, strict=True)
             except (lexicon.LexiconError, OSError, ValueError) as exc:
                 raise EngineError(getattr(exc, "code", "lexicon_error"), str(exc)) from exc
             return self.learning_status()
@@ -328,6 +397,8 @@ class Engine:
             if not self._context:
                 raise EngineError("closed", "engine is closed")
             if not self._store:
+                if self._store_root is not None:
+                    raise EngineError(self._store_error or "storage_error", "personal store is unavailable")
                 raise EngineError("learning_unavailable", "user phrases require explicit user_data_dir")
             try:
                 if method == "add_phrase":
