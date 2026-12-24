@@ -120,6 +120,24 @@ class ControllerTests(unittest.TestCase):
         self.c.key(RETURN, 0, 0)
         self.assertEqual(self.commits, ["ni"])
 
+    def test_backend_failure_is_logged_once_without_input(self):
+        convert = self.backend.convert
+
+        def fail(*_):
+            error = RuntimeError("secret-text 你好")
+            error.code = "store_corrupt"
+            raise error
+        self.backend.convert = fail
+        with self.assertLogs("server_ime.platform", "WARNING") as logs:
+            self.type("nihao")
+            self.backend.convert = convert
+            self.type("a")
+        self.assertEqual(len(logs.output), 2, logs.output)
+        self.assertIn("backend_failed op=convert code=store_corrupt type=RuntimeError", logs.output[0])
+        self.assertIn("backend_recovered", logs.output[1])
+        self.assertTrue(all("secret" not in line and "nihao" not in line for line in logs.output))
+        self.assertEqual(self.c.snapshot()["error"], "")
+
     def test_partial_selection_supported(self):
         self.type("nihao")
         self.backend.select = lambda cid: Selection("你", "hao", 3)

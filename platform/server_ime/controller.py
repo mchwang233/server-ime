@@ -1,5 +1,7 @@
 """Platform-owned key, focus, composition and UI state lifecycle; no GI needed."""
 from dataclasses import asdict
+import time
+from .events import log_event  # operation, error code and class only; never input
 from .port import Candidate, Conversion, InputContext
 
 SHIFT, CONTROL, ALT = 1, 4, 8
@@ -13,6 +15,7 @@ DIRECT_PURPOSES = {2, 3, 4, 8, 9}  # digits, number, phone, password, PIN
 SENSITIVE_PURPOSES = {8, 9}
 MAX_COMPOSITION = 256
 MAX_CANDIDATES = 200
+FAILURE_LOG_INTERVAL = 60.0  # seconds; the same failure on every key is logged once a minute
 
 
 class Controller:
@@ -28,6 +31,7 @@ class Controller:
         self.composition, self.cursor = "", 0
         self.conversion = Conversion("", 0)
         self.selected, self.revision, self.error = 0, 0, ""
+        self._failure, self._failure_logged_at = None, 0.0
         self.closed = False
         self.cursor_rect = None
 
@@ -65,6 +69,15 @@ class Controller:
             "status": "测试后端" if self.session.deterministic else "中文输入",
         }
 
+    def backend_failed(self, op, exc):
+        """Log a failed engine call (rate limited) and return the error state."""
+        failure = (op, getattr(exc, "code", None), type(exc).__name__)
+        now = time.monotonic()
+        if failure != self._failure or now - self._failure_logged_at >= FAILURE_LOG_INTERVAL:
+            log_event("backend_failed", op=op, code=failure[1] or "-", type=failure[2])
+            self._failure, self._failure_logged_at = failure, now
+        return f"backend-{op}-failed"
+
     def emit(self):
         self.revision += 1
         self.publish(self.snapshot())
@@ -74,8 +87,8 @@ class Controller:
         self.conversion, self.selected = Conversion("", 0), 0
         try:
             self.session.reset()
-        except Exception:
-            self.error = "backend-reset-failed"
+        except Exception as exc:
+            self.error = self.backend_failed("reset", exc)
 
     def focus_in(self):
         self.clear()
@@ -117,8 +130,8 @@ class Controller:
         self.context = context
         try:
             self.session.set_context(context)
-        except Exception:
-            self.error = "backend-context-failed"
+        except Exception as exc:
+            self.error = self.backend_failed("context", exc)
             self.clear()
         self.emit()
 
@@ -143,11 +156,14 @@ class Controller:
                 raise ValueError("invalid digit policy")
             self.conversion = Conversion(result.preedit, result.cursor,
                 tuple(Candidate(c.id, c.text, c.annotation) for c in result.candidates), literal_digits)
+            if self.error:
+                log_event("backend_recovered", after=self.error)
+                self._failure = None
             self.selected, self.error = 0, ""
-        except Exception:
+        except Exception as exc:
             # Preserve already consumed characters for raw Return/Space commit.
             self.conversion = Conversion(self.composition, self.cursor)
-            self.selected, self.error = 0, "backend-convert-failed"
+            self.selected, self.error = 0, self.backend_failed("convert", exc)
         self.emit()
 
     def set_mode(self, mode, revision=None):
@@ -179,8 +195,8 @@ class Controller:
                     or len(result.remaining) > MAX_COMPOSITION
                     or type(result.cursor) is not int or not 0 <= result.cursor <= len(result.remaining)):
                 raise ValueError("invalid selection")
-        except Exception:
-            self.error = "backend-select-failed"
+        except Exception as exc:
+            self.error = self.backend_failed("select", exc)
             self.emit()
             return False
         self.composition, self.cursor = result.remaining, result.cursor
@@ -265,5 +281,5 @@ class Controller:
         self.closed = True
         try:
             self.session.close()
-        except Exception:
-            self.error = "backend-close-failed"
+        except Exception as exc:
+            self.error = self.backend_failed("close", exc)
