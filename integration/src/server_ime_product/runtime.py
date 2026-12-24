@@ -95,6 +95,8 @@ def run_service(args):
     from server_ime.ibus_adapter import ServerIME, icon_path
     from server_ime.state_service import StateService
     from .rpc import Service, NAME
+    from server_ime import events
+    events.configure()  # engine/platform failures -> run/service.log (codes only)
     if not os.environ.get('IBUS_ADDRESS'):
         raise RuntimeError('IBUS_ADDRESS must be explicit')
     manager = Manager(args.config, args.data_dir)

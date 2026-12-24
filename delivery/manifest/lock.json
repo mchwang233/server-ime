@@ -1,17 +1,17 @@
 {
   "assembly_version": "0.2.9",
-  "build_record": "build/0.1.16/build.json",
-  "build_record_sha256": "d43ee62199b062fbe5d0f81d3ff10d94f6ba9381d93986cebde1b908db1560b6",
+  "build_record": "build/0.1.17/build.json",
+  "build_record_sha256": "d0bb09e2fa6ba0a3162d2d5c84911b1fe2b282a8203a83e2185309ff00d26189",
   "built_at": "2026-10-28T00:00:00Z",
   "components": {
     "engine": {
-      "bytes": 186476415,
-      "digest": "c938f6ccd16e34170245d5edcea25baa536775ae252a3f98fd0652ad251e7b66",
-      "files": 303
+      "bytes": 186482677,
+      "digest": "8a5021229e0f3ba78ece426815bf39327e8a76654781199026952d43147eb8b4",
+      "files": 304
     },
     "integration": {
-      "bytes": 174029,
-      "digest": "26be74c9c7d4fa381744fcf8d61817c51573b6a539e2022bcc5bd1b245119097",
+      "bytes": 174146,
+      "digest": "36e47c0c04d1e389b64d53bda818a6bcb8897a255500cbbd404312b659270ec0",
       "files": 23
     },
     "interface": {
@@ -20,14 +20,14 @@
       "files": 28
     },
     "lexicon": {
-      "bytes": 406872,
-      "digest": "c6e2b53a4d9d89577622f65ef1a2e2598ea04c725d60582992e26967d2e11cea",
+      "bytes": 412610,
+      "digest": "d4580cd20f7489e97a922cda6acf74a795f3a4cfafdf9d17d04d34417e05cc69",
       "files": 38
     },
     "platform": {
-      "bytes": 117292,
-      "digest": "d4f98e55d053e3f6f88109d9cdaf9c3ab0e6c0d26c8861b870e7368c2bf1b73d",
-      "files": 28
+      "bytes": 120365,
+      "digest": "d4f0b2ef59cde0a6cdecd82ac1e2e3f1d190562376df8d02f88f1961c985e57c",
+      "files": 29
     }
   },
   "installer_tool_version": "0.1.0",
@@ -294,17 +294,17 @@
     "lock_version": 1
   },
   "package": {
-    "files": 140,
-    "path": "dist/server-ime-0.1.16.tar.gz",
-    "sha256": "1df2602909c37ed6c1b9e86b3e69050f9a6a666a3f46a9f08cced3a54583bf66"
+    "files": 141,
+    "path": "dist/server-ime-0.1.17.tar.gz",
+    "sha256": "b70e1e67f4a0367e499239e643eb217fcfb972e49d94969e8f5eb5f6e4612540"
   },
   "path_base": "delivery",
   "product": "server-ime",
-  "release_note": "托盘显示中/英（字更大），输入法图标",
+  "release_note": "个人词库损坏后仍能继续打字，并自动恢复",
   "schema": "ime.version-lock/1",
   "sources": {
-    "path": "dist/server-ime-0.1.16-sources.tar.gz",
-    "sha256": "ff21e72c6d96c1ecdde895de79bce17653a4e6d0a09eb93c877d5273d26a2045"
+    "path": "dist/server-ime-0.1.17-sources.tar.gz",
+    "sha256": "9b0acb09cccd45a6d5263e45929e13ea7002c4c38cbce9fac9f3f120da9b5139"
   },
-  "version": "0.1.16"
+  "version": "0.1.17"
 }
