@@ -24,6 +24,60 @@ DIAGNOSE_SCHEMA = "ime.diagnose/1"
 PRIVACY_NOTE = "本报告不含任何输入文本或个人词条内容：仅包含路径、大小、权限与校验值。"
 PROBE_TIMEOUT = 8
 DATA_FILE_LIMIT = 500
+EVENT_LOG_TAIL = 2 * 1024 * 1024  # bytes read from the end of each service log
+# Only lines written by server_ime.events / the engine's log_event are read, and
+# only their whitelisted tokens are reported: no free text from the log.
+EVENT_RE = re.compile(r"server-ime-event (\S+) (server_ime\.[a-z_.]+) ([a-z_]+)((?: [a-z_]+=[A-Za-z0-9_.-]+)*)\s*$")
+EVENT_KEYS = ("op", "code", "type", "after", "using", "pending")
+
+
+def _service_logs(data_dir):
+    env = os.environ
+    candidates = []
+    if data_dir:
+        candidates.append(os.path.join(data_dir, "run", "service.log"))
+    cache = env.get("XDG_CACHE_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".cache")
+    candidates.append(os.path.join(cache, "server-ime", "run", "service.log"))
+    seen, found = set(), []
+    for path in candidates:
+        real = os.path.realpath(path)
+        if real not in seen and os.path.isfile(real):
+            seen.add(real)
+            found.append(path)
+    return found
+
+
+def _runtime_events(data_dir):
+    """Count server-ime events in the service logs, newest state per kind."""
+    groups, order, logs = {}, [], []
+    for path in _service_logs(data_dir):
+        logs.append(path)
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - EVENT_LOG_TAIL))
+                data = handle.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in data.splitlines():
+            match = EVENT_RE.match(line)
+            if not match:
+                continue
+            at, logger, event, rest = match.groups()
+            fields = dict(item.split("=", 1) for item in rest.split())
+            fields = {key: fields[key] for key in EVENT_KEYS if key in fields}
+            key = (logger, event, fields.get("op"), fields.get("code"))
+            if key not in groups:
+                groups[key] = {"component": logger.split(".", 1)[1], "event": event, "count": 0}
+            groups[key].update(fields)
+            groups[key]["count"] += 1
+            groups[key]["last_at"] = at
+            order.append((at, logger, event))
+    rows = sorted(groups.values(), key=lambda row: row["last_at"], reverse=True)
+    last = {}
+    for at, logger, event in order:
+        last[logger] = event
+    return {"logs": logs, "events": rows[:30], "last": last}
 
 
 def _probe_executable(item):
@@ -149,6 +203,7 @@ def collect(prefix, data_dir=None, *, allowed_roots=(), include_hashes=True):
         "runtime": [],
         "entrypoints": [],
         "data": {},
+        "events": {},
         "warnings": [],
         "errors": [],
     }
@@ -222,6 +277,17 @@ def collect(prefix, data_dir=None, *, allowed_roots=(), include_hashes=True):
         report["warnings"].append("运行数据目录权限过宽（%s），建议 chmod 700" % report["data"].get("mode"))
     if effective_data and not report["data"].get("exists"):
         report["warnings"].append("运行数据目录不存在: %s" % effective_data)
+
+    events = _runtime_events(effective_data)
+    report["events"] = events
+    if events["last"].get("server_ime.engine") == "store_unavailable":
+        failed = next(row for row in events["events"] if row["event"] == "store_unavailable")
+        report["warnings"].append("个人词库读取失败（%s）：输入法已改用基础词库继续工作，并会自动重试；"
+                                  "可运行 lexicon verify 检查" % failed.get("code", "-"))
+    if events["last"].get("server_ime.platform") == "backend_failed":
+        failed = next(row for row in events["events"] if row["event"] == "backend_failed")
+        report["warnings"].append("最近一次转换失败尚未恢复（%s %s）；候选框会显示“输入服务暂不可用”"
+                                  % (failed.get("op", "-"), failed.get("code", "-")))
 
     if state and current:
         entry = state["versions"].get(current, {})
@@ -341,6 +407,17 @@ def render_text(report):
             lines.append("  ...（清单已截断）")
     else:
         lines.append("  目录不存在或未配置: %s" % data.get("path"))
+    events = report.get("events") or {}
+    lines.append("")
+    lines.append("[运行事件]")
+    if events.get("events"):
+        for item in events["events"][:20]:
+            extra = " ".join("%s=%s" % (key, item[key]) for key in EVENT_KEYS if key in item)
+            lines.append("  %s %-9s %-18s x%-4d %s" % (item["last_at"], item["component"], item["event"], item["count"], extra))
+    elif events.get("logs"):
+        lines.append("  日志中没有异常事件")
+    else:
+        lines.append("  未找到 service.log")
     lines.append("")
     lines.append("[结论]")
     lines.append("  ok=%s 错误=%d 警告=%d" % (report["ok"], report["summary"]["errors"], report["summary"]["warnings"]))
