@@ -34,6 +34,7 @@ class ServerIME(IBus.Engine):
         # the object path is not available here. IDs are intentionally opaque.
         self.controller = type(self).controller_factory(type(self).backend_factory(),
             "engine-" + uuid.uuid4().hex, self.render, self.commit)
+        self.controller.custom_panel = self.candidate_presentation == "custom"
         self.state_service.add(self.controller)
 
     def commit(self, text):
@@ -92,7 +93,19 @@ class ServerIME(IBus.Engine):
             text.append_attribute(IBus.AttrType.UNDERLINE, IBus.AttrUnderline.SINGLE, 0, len(preedit["text"]))
         # CLEAR prevents the client committing stale preedit on focus transfer.
         self.update_preedit_text_with_mode(text, preedit["cursor"], preedit["visible"], IBus.PreeditFocusMode.CLEAR)
+        self._render_panel(state)
+        self.state_service.publish(state)
+
+    def _render_panel(self, state):
         native = self.candidate_presentation == "native"
+        # The custom panel gets the full snapshot on every revision. IBus only
+        # needs the empty native surfaces and tray properties on transitions.
+        # Never cache preedit, candidates or other user input here.
+        panel_state = None if native else (
+            state["focused"], state["enabled"], state["mode"], state["direct_input"],
+            state["private"], state["status"], state["backend"], bool(self.settings_command))
+        if not native and panel_state == getattr(self, "_custom_panel_state", None):
+            return
         table = IBus.LookupTable.new(state["page_size"], state["selected_index"] if native else 0, True, False)
         table.set_orientation(IBus.Orientation.VERTICAL)
         for index in range(state["page_size"]):
@@ -115,19 +128,22 @@ class ServerIME(IBus.Engine):
         if mode.get_symbol().get_text() != getattr(self, "_tray_icon", None):
             self._tray_icon = mode.get_symbol().get_text()
             self.update_property(mode)
-        self.state_service.publish(state)
+        self._custom_panel_state = panel_state
 
     def do_process_key_event(self, keyval, keycode, state):
         return self.controller.key(keyval, keycode, state)
 
     def do_focus_in(self):
         self._tray_icon = None  # the panel shows the engine icon again on focus
+        self._custom_panel_state = None
         self.controller.focus_in()
 
     def do_focus_out(self):
         self.controller.focus_out()
 
     def do_enable(self):
+        if self.candidate_presentation == "custom":
+            self._tray_icon = self._custom_panel_state = None
         self.controller.enable()
 
     def do_disable(self):

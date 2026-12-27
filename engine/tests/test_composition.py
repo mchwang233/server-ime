@@ -147,6 +147,20 @@ class CompositionTests(unittest.TestCase):
                 self.assertEqual('松湾试验台API7', s.set_composition('songwanshiyantaiAPI7')['candidates']['items'][0]['text'])
                 self.assertFalse(s.config.learning)
 
+    def test_platform_rows_match_public_api_for_every_page(self):
+        port = PlatformSession()
+        self.addCleanup(port.close)
+        for raw, cursor in [('', 0), ('n', 1), ("xi'an", 2), ('nihaoAPI2', 6),
+                            ('nihaoAPI2shijie', 9), ('nühao', 4), ('vv', 0)]:
+            with self.subTest(raw=raw):
+                result = port.convert(raw, cursor)
+                state = port._session.state()
+                self.assertEqual(result.preedit, state['preedit']['text'])
+                self.assertEqual(result.cursor, state['preedit']['cursor'])
+                self.assertEqual(result.literal_digits, state['composition']['literal_digits'])
+                self.assertEqual([(c.id, c.text, c.annotation) for c in result.candidates],
+                                 [(c['id'], c['text'], '') for c in port._session.candidate_list()])
+
     def test_platform_port_prefix_remaining_and_context(self):
         p = PlatformSession()
         try:

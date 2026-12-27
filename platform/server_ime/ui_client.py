@@ -40,8 +40,8 @@ class StateClient:
 
     def subscribe(self, on_state, on_removed=lambda context_id: None):
         for signal, callback in [
-            ("StateChanged", lambda params: on_state(json.loads(params.unpack()[1]))),
-            ("ContextRemoved", lambda params: on_removed(params.unpack()[0])),
+            ("StateChanged", lambda params: on_state(json.loads(params.get_child_value(1).get_string()))),
+            ("ContextRemoved", lambda params: on_removed(params.get_child_value(0).get_string())),
         ]:
             self.subscriptions.append(self.connection.signal_subscribe(BUS_NAME, INTERFACE, signal,
                 OBJECT_PATH, None, Gio.DBusSignalFlags.NONE,

@@ -41,20 +41,27 @@ def state_client_class():
 class Client:
     """薄封装：为界面提供 subscribe/get_state/select/page/set_mode 与版本安全的动作。"""
 
-    def __init__(self, state_client=None):
+    def __init__(self, state_client=None, *, selection_via_signal=False):
         if state_client is None:
             state_client = state_client_class()()
         self._client = state_client
+        self._selection_via_signal = selection_via_signal
 
     def __getattr__(self, name):
         return getattr(self._client, name)
 
     def act(self, snapshot, kind, value):
-        """按当前快照发动作；返回 (accepted, 新快照)。旧 revision 被拒时自动重读。"""
+        """返回 (accepted, 新快照)。被拒时重读，不自动重试。
+
+        已订阅 StateChanged 的面板可启用 selection_via_signal。此时仅选词成功
+        返回 (True, None)，后续完整快照由订阅回调接收。
+        """
         if snapshot is None:
             return False, None
         if kind == "select":
             accepted = self._client.select_candidate(snapshot, value)
+            if accepted and self._selection_via_signal:
+                return True, None
         elif kind == "page":
             accepted = self._client.page(snapshot, value)
         elif kind == "mode":

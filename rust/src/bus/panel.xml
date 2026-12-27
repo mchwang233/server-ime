@@ -1,0 +1,3 @@
+<node><interface name="org.superpartner.ServerIME.Panel1">
+      <method name="Geometry"><arg type="s" direction="out"/></method>
+      </interface></node>

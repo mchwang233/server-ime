@@ -1,8 +1,7 @@
 """Platform-owned key, focus, composition and UI state lifecycle; no GI needed."""
-from dataclasses import asdict
 import time
 from .events import log_event  # operation, error code and class only; never input
-from .port import Candidate, Conversion, InputContext
+from .port import Candidate, Conversion, DisplayConversion, InputContext
 
 SHIFT, CONTROL, ALT = 1, 4, 8
 SUPER, HYPER, META, RELEASE = 1 << 26, 1 << 27, 1 << 28, 1 << 30
@@ -34,6 +33,8 @@ class Controller:
         self._failure, self._failure_logged_at = None, 0.0
         self.closed = False
         self.cursor_rect = None
+        self.custom_panel = False
+        self.display_convert = None  # Only the composition root can install the native adapter.
 
     @property
     def blocked(self):
@@ -43,31 +44,45 @@ class Controller:
     def active(self):
         return self.enabled and self.focused and not self.closed
 
-    def snapshot(self):
+    def snapshot(self, *, _display=False):
         page_start = self.selected // self.page_size * self.page_size
-        visible = self.active and not self.blocked and self.mode == "zh"
+        blocked = self.blocked
+        visible = self.active and not blocked and self.mode == "zh"
+        if not visible:
+            candidates = []
+        elif _display and type(self.conversion) is DisplayConversion:
+            candidates = self.conversion
+        else:
+            # The public API gives callers independent mutable rows.
+            candidates = [{"id": c.id, "text": c.text, "annotation": c.annotation, "index": i}
+                          for i, c in enumerate(self.conversion.candidates)]
         return {
             "schema_version": 1, "context_id": self.context_id,
             "revision": self.revision, "focused": self.focused,
             "enabled": self.enabled, "mode": self.mode,
             "purpose": self.context.purpose, "hints": self.context.hints,
-            "private": self.context.private, "direct_input": self.blocked,
+            "private": self.context.private, "direct_input": blocked,
             "backend": self.session.backend_id,
             "deterministic": self.session.deterministic,
             "error": self.error,
-            "cursor_rect": self.cursor_rect,
+            "cursor_rect": self.cursor_rect.copy() if self.cursor_rect is not None else None,
             "preedit": {"text": self.conversion.preedit if visible else "",
                         "cursor": self.conversion.cursor if visible else 0,
                         "visible": bool(visible and self.composition)},
-            "candidates": [dict(asdict(c), index=i)
-                           for i, c in enumerate(self.conversion.candidates)] if visible else [],
             "candidate_visible": bool(visible and self.conversion.candidates),
             "literal_digits": bool(visible and self.conversion.literal_digits),
             "selected_index": self.selected, "page_start": page_start,
             "page_size": self.page_size,
             "page_count": (len(self.conversion.candidates) + self.page_size - 1) // self.page_size,
             "status": "测试后端" if self.session.deterministic else "中文输入",
+            "candidates": candidates,
         }
+
+    def publication(self):
+        """Only the product's custom IBus publisher accepts prepared arrays."""
+        if self.custom_panel and type(self.conversion) is DisplayConversion:
+            return self.snapshot(_display=True)
+        return self.snapshot()
 
     def backend_failed(self, op, exc):
         """Log a failed engine call (rate limited) and return the error state."""
@@ -80,7 +95,7 @@ class Controller:
 
     def emit(self):
         self.revision += 1
-        self.publish(self.snapshot())
+        self.publish(self.publication())
 
     def clear(self):
         self.composition, self.cursor = "", 0
@@ -135,27 +150,44 @@ class Controller:
             self.clear()
         self.emit()
 
+    @staticmethod
+    def _validated_rows(candidates):
+        # Detach mutable foreign rows and enforce the ordinary v1 contract.
+        ids, rows = set(), []
+        for row in candidates:
+            if type(row) is not Candidate:
+                row = Candidate(row.id, row.text, row.annotation)
+            cid, text, annotation = row
+            if (not isinstance(cid, str) or not cid or cid in ids or not isinstance(text, str)
+                    or not text or not isinstance(annotation, str)):
+                raise ValueError("invalid candidate ids or text")
+            ids.add(cid)
+            rows.append(row)
+        return tuple(rows)
+
     def convert(self):
         if not self.composition:
             self.clear()
             self.emit()
             return
         try:
-            result = self.session.convert(self.composition, self.cursor)
+            prepared = self.custom_panel and self.display_convert is not None
+            if prepared:
+                result = self.display_convert(self.composition, self.cursor, DisplayConversion.from_native)
+            else:
+                result = self.session.convert(self.composition, self.cursor)
             if not isinstance(result.preedit, str):
                 raise ValueError("invalid conversion")
             if type(result.cursor) is not int or not 0 <= result.cursor <= len(result.preedit) or len(result.candidates) > MAX_CANDIDATES:
                 raise ValueError("invalid cursor or candidate count")
-            ids = [c.id for c in result.candidates]
-            if len(ids) != len(set(ids)) or any(not isinstance(c.id, str) or not c.id
-                    or not isinstance(c.text, str) or not c.text or not isinstance(c.annotation, str)
-                    for c in result.candidates):
-                raise ValueError("invalid candidate ids or text")
             literal_digits = getattr(result, 'literal_digits', False)
             if type(literal_digits) is not bool:
                 raise ValueError("invalid digit policy")
-            self.conversion = Conversion(result.preedit, result.cursor,
-                tuple(Candidate(c.id, c.text, c.annotation) for c in result.candidates), literal_digits)
+            if prepared and type(result) is DisplayConversion:
+                self.conversion = result
+            else:
+                rows = self._validated_rows(result.candidates)
+                self.conversion = Conversion(result.preedit, result.cursor, rows, literal_digits)
             if self.error:
                 log_event("backend_recovered", after=self.error)
                 self._failure = None

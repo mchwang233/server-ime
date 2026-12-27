@@ -4,8 +4,11 @@ import ast
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tarfile
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -14,6 +17,25 @@ OUT=BUILD/'product'
 VERSION=ast.literal_eval((ROOT/'integration/src/server_ime_product/__init__.py').read_text().split('__version__ =',1)[1].strip())
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def build_candidates():
+    """Compile from source into the assembly work area, never reuse a checkout .so."""
+    mode = os.environ.get('SERVER_IME_RUST', 'auto')
+    if mode == '0' or (mode != '1' and not shutil.which('cargo')):
+        return
+    target = BUILD / 'rust'
+    triple = 'x86_64-unknown-linux-gnu'
+    try:
+        subprocess.run(['cargo', 'build', '--release', '--offline', '--locked',
+                        '--manifest-path', str(ROOT / 'engine/native/rust/Cargo.toml'),
+                        '--target', triple, '--target-dir', str(target)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        if mode == '1':
+            raise
+        print('Rust build unavailable, packaging Python candidate handling', file=sys.stderr)
+        return
+    library = 'libsime_candidates.so'
+    shutil.copyfile(target / triple / 'release' / library, OUT / 'engine/native' / library)
 
 def main():
     handoff=json.loads((ROOT/'integration/handoff.json').read_text())
@@ -33,7 +55,7 @@ def main():
     OUT.mkdir(parents=True)
     directories=['integration/src','integration/bin','integration/docs','platform/server_ime','interface/src',
                  'interface/config','engine/src','engine/data','engine/docs','engine/vendor/runtime',
-                 'engine/vendor/libime','engine/native',
+                 'engine/vendor/libime',
                  'engine/vendor/sources','lexicon/src','lexicon/data/base','lexicon/licenses']
     def ignore(directory,names):
         return [n for n in names if n in {'__pycache__','capabilities-fixture.json'}
@@ -41,7 +63,7 @@ def main():
                 or n.endswith('.pyc')]
     for folder in directories:
         shutil.copytree(ROOT/folder,OUT/folder,ignore=ignore)
-    files=['engine/LICENSE','engine/dependencies.json','engine/vendor.lock.json',
+    files=['engine/LICENSE','engine/dependencies.json','engine/vendor.lock.json','engine/native/sime_libime.cpp',
            'engine/vendor/libpinyin-2.6.0-4.el9.src.rpm','engine/vendor/libpinyin-2.6.0.tar.gz',
            'platform/LICENSE','lexicon/SOURCES.md','interface/docs/config-format.md',
            'interface/LICENSE','interface/SOURCES.md',
@@ -49,6 +71,7 @@ def main():
     for filename in files:
         target=OUT/filename;target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/filename,target)
+    build_candidates()
     handoff=json.loads((ROOT/'integration/handoff.json').read_text())
     compatibility=json.loads((ROOT/'integration/compatibility.json').read_text())
     compatibility.update(dict(

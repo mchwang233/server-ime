@@ -1,0 +1,9 @@
+<node><interface name="org.superpartner.ServerIME1">
+<method name="ListContexts"><arg name="contexts" type="as" direction="out"/></method>
+<method name="GetState"><arg name="context" type="s" direction="in"/><arg name="json" type="s" direction="out"/></method>
+<method name="SelectCandidate"><arg name="context" type="s" direction="in"/><arg name="id" type="s" direction="in"/><arg name="revision" type="t" direction="in"/><arg name="accepted" type="b" direction="out"/></method>
+<method name="Page"><arg name="context" type="s" direction="in"/><arg name="delta" type="i" direction="in"/><arg name="revision" type="t" direction="in"/><arg name="accepted" type="b" direction="out"/></method>
+<method name="SetMode"><arg name="context" type="s" direction="in"/><arg name="mode" type="s" direction="in"/><arg name="revision" type="t" direction="in"/><arg name="accepted" type="b" direction="out"/></method>
+<signal name="StateChanged"><arg name="context" type="s"/><arg name="json" type="s"/></signal>
+<signal name="ContextRemoved"><arg name="context" type="s"/></signal>
+</interface></node>

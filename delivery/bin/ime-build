@@ -165,15 +165,19 @@ SOURCE_REQUIRED = (
 PROJECT_SOURCE_MEMBERS = (
     "engine/src", "engine/data", "engine/tools", "engine/tests", "engine/docs", "engine/bin",
     "engine/CMakeLists.txt", "engine/dependencies.json", "engine/README.md", "engine/vendor/runtime",
-    "platform/server_ime", "platform/README.md", "platform/docs",
+    "platform/server_ime", "platform/README.md", "platform/docs", "platform/tests",
+    "interface/tests/test_panel_reuse.py", "interface/tests/test_bridge.py",
     "interface/handoff.json", "interface/src", "interface/config", "interface/bin", "interface/docs", "interface/README.md",
-    "integration/src", "integration/bin", "integration/tools", "integration/docs", "integration/README.md", "integration/compatibility.json", "integration/handoff.json",
+    "integration/src", "integration/bin", "integration/tools", "integration/tests/test_display.py",
+    "integration/docs", "integration/README.md", "integration/compatibility.json", "integration/handoff.json",
     "lexicon/src", "lexicon/data/base", "lexicon/bin", "lexicon/tools", "lexicon/format",
     "delivery/bin", "delivery/lib", "delivery/tests", "delivery/docs/install-lifecycle.md",
     "delivery/docs/diagnostics-privacy.md", "delivery/docs/SOURCE-BUILD.md", "delivery/docs/实机验收.md",
     "delivery/manifest/component-manifest.schema.json",
     "README.md", "delivery/bin/ime-sources",
-    "engine/native", "engine/vendor/libime/README.md", "engine/vendor/libime/licenses",
+    "engine/native/sime_libime.cpp", "engine/native/rust/Cargo.toml", "engine/native/rust/Cargo.lock",
+    "engine/native/rust/src", "engine/vendor/libime/README.md", "engine/vendor/libime/licenses",
+    "lexicon/corpus/eval",
 )
 SOURCE_REQUIRED += PROJECT_SOURCE_MEMBERS
 
@@ -265,7 +269,7 @@ def tree_digest(path, skip=()):
 def classify(rel):
     if rel == "bin/server-ime":
         return "executable", "0755"
-    if rel.startswith("engine/vendor/runtime/lib/"):
+    if rel.startswith("engine/vendor/runtime/lib/") or rel == "engine/native/libsime_candidates.so":
         return "library", "0644"
     if rel.startswith("engine/vendor/runtime/data/"):
         return "data", "0644"
@@ -623,6 +627,10 @@ def main(argv=None):
     record_path = work / "build.json"
     # Explicit project source allowlist excludes evidence, generated builds and browsers.
     selected = {name: path for name, path in members}
+    # Keep the same libime model and C ABI for standalone rebuilds and the
+    # typing benchmark. The assembly has already materialized the .so aliases.
+    for rel in ("engine/vendor/libime/lib", "engine/vendor/libime/data"):
+        selected[rel] = product / rel
     for rel in PROJECT_SOURCE_MEMBERS:
         path = ROOT / rel
         candidates = sorted(path.rglob("*")) if path.is_dir() else [path]
@@ -651,7 +659,7 @@ def main(argv=None):
         ("platform", "platform"),
         ("integration", "integration"),
     ):
-        skip = ("__pycache__", "build", "checks", "evidence", ".runtime", "browser-runtime")
+        skip = ("__pycache__", "build", "checks", "evidence", ".runtime", "browser-runtime", "native/rust/target")
         inputs[name] = tree_digest(ROOT / rel, skip=skip)
     record = {
         "schema": BUILD_SCHEMA,

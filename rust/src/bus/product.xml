@@ -1,0 +1,4 @@
+<node><interface name="org.superpartner.ServerIME.Product1">
+<method name="Call"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+<signal name="SettingsChanged"><arg type="s"/></signal>
+</interface></node>

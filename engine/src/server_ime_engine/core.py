@@ -1,4 +1,5 @@
 """Public version 1 conversion/session interface. SPDX-License-Identifier: GPL-3.0-or-later."""
+from base64 import urlsafe_b64encode
 from copy import deepcopy
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -16,6 +17,7 @@ from .composition import Composer, spans, literal_key
 from .options import FUZZY_RULES, CORRECTION_RULES, DOUBLE_SCHEMES, rules_flags, sensitive
 from . import lexicon_adapter as lexicon
 from . import libime_backend
+from .rust_backend import CandidateBatch
 
 
 API_VERSION = "1.0"
@@ -151,7 +153,10 @@ class Engine:
                 self._native = Native(self.runtime_dir)
             except (OSError, AttributeError) as exc:
                 raise EngineError("dependency_missing", str(exc)) from exc
-            # Full pinyin is decoded by libime when its runtime is present (libime_dir=False: never).
+            # A legacy user_dir contains native libpinyin tables that libime
+            # cannot read. The desktop's user_data_dir overlay works with both.
+            if user_dir is not None and libime_dir is None:
+                libime_dir = False
             libime_root = Path(libime_dir or root / "vendor/libime")
             if libime_dir is not False and libime_backend.available(libime_root):
                 try:
@@ -517,7 +522,9 @@ class Session:
         self._readings = []
         if not self._instance:
             raise EngineError("native_error", "could not allocate session")
-        self._nonce = uuid.uuid4().hex
+        # Every candidate carries this token. Preserve all UUID bytes while
+        # using 22 instead of 32 ASCII characters in the state channel.
+        self._nonce = urlsafe_b64encode(uuid.uuid4().bytes).rstrip(b"=").decode("ascii")
         self.revision = 0
         self.raw = ""
         self.cursor = self.offset = self.parsed = self.page = self.total = 0
@@ -632,28 +639,49 @@ class Session:
                            if split(rest[:end].strip("'") or "'") is not None), "")
             if prefix:
                 found = self._libime.decode(self._ime_context, prefix, flags)
-        order, seen = [], set()
-        for text, end, reading in found:
-            # libime keeps letters it cannot read inside the text ("你哈哦vv"); such
-            # input stays unparsed, as with libpinyin.
-            if self._unread(text):
-                continue
-            if not self.config.incomplete:
-                # Initials alone ("nh" for 女孩) only when incomplete pinyin is on.
-                path = split(rest[:end].strip("'"))
-                if path is None or len(path) != len(reading.split("'")):
+        # Multiple model rows can cover the same raw prefix. Strict mode
+        # checks each prefix once, before deduplication by mapped positions.
+        if not self.config.incomplete:
+            sizes = {}
+            strict = []
+            for text, end, reading in found:
+                if end not in sizes:
+                    path = split(rest[:end].strip("'"))
+                    sizes[end] = len(path) if path else 0
+                if sizes[end] == reading.count("'") + 1:
+                    strict.append((text, end, reading))
+            found = strict
+        rust = self._libime.rust
+        # The native batch orders rows by model end. A spelling rewrite can
+        # merge two ends, and strict mode can discard a duplicate's first
+        # reading. Re-rank those cases against the actual raw coordinates.
+        if isinstance(found, CandidateBatch) and not self.offset and rest == self.raw:
+            ends, indices = found.ends, found.ranked
+        else:
+            ends = bytes(positions[end] + self.offset for _, end, _ in found)
+            indices = rust.rank((row[0] for row in found), ends) if rust else None
+        if indices is None:
+            indices, seen = [], set()
+            for i, (text, _, _) in enumerate(found):
+                # The model can leave unparsed letters inside a Han phrase.
+                key = (text, ends[i])
+                if text.isascii() or self._unread(text) or key in seen:
                     continue
-            end = positions[end] + self.offset
-            if (text, end) in seen or text.isascii():
-                continue
-            seen.add((text, end))
-            full = not self.raw[end:].strip("'")
+                seen.add(key)
+                indices.append(i)
+        order, covered = [], self.offset
+        complete = len(self.raw.rstrip("'"))
+        for i in indices:
+            text, _, reading = found[i]
+            end = ends[i]
+            if end > covered:
+                covered = end
+            full = end >= complete
             order.append({"text": text, "pinyin": reading, "kind": "libime", "end": end,
                           "candidate_kind": "sentence" if full else "phrase",
                           "annotation": "整句" if full else "词语"})
         self._order, self.total = order, len(order)
-        covered = max((row["end"] for row in order), default=self.offset)
-        self.parsed = len(self.raw) if not self.raw[covered:].strip("'") else covered
+        self.parsed = len(self.raw) if covered >= complete else covered
         self.preview = self.selected + order[0]["text"] if order else ""
 
     def _refresh(self):
@@ -718,7 +746,8 @@ class Session:
         # repairs are only tried when the input is not complete, valid pinyin,
         # and is short: each one decodes the whole input again (about 8 ms per
         # 10 letters), and a long input not yet complete is mostly mid-typing.
-        if self._libime and (split(self.raw) is not None or len(self.raw) > REPAIR_LIMIT):
+        if self._libime and (not self.config.correction['enabled']
+                             or len(self.raw) > REPAIR_LIMIT or split(self.raw) is not None):
             return
         if self._expansion is None:
             self._expansion = Expansion(self._n, self._context)
@@ -754,12 +783,15 @@ class Session:
     def _source_text(self, source):
         return source['text'] if isinstance(source, dict) else self._n.candidate(*self._source(source))[1]
 
+    @staticmethod
+    def _annotation(source):
+        return source.get('annotation') or ("用户短语" if source["kind"] == "custom" else "个人词频")
+
     def _candidate(self, index):
         source = self._order[index] if self._order is not None else index
         if isinstance(source, dict):
             return {"id": f"{self._nonce}:{self.revision}:{index}", "index": index,
-                    "text": source["text"], "annotation": source.get('annotation') or
-                    ("用户短语" if source["kind"] == "custom" else "个人词频"),
+                    "text": source["text"], "annotation": self._annotation(source),
                     "kind": source.get('candidate_kind', 'sentence'),
                     **({'input_end': source.get('end'), 'literal': not source.get('units') and '_local' not in source}
                        if source['kind'] == 'composition' else {})}
@@ -843,17 +875,30 @@ class Session:
             self._decode()
             return self._state()
 
+    def _set_composition(self, text, cursor):
+        self._check()
+        text = composition_text(text)
+        cursor = len(text) if cursor is None else integer(cursor, 'cursor', 0, len(text))
+        self._composition = True
+        self.raw, self.cursor = text, cursor
+        self.revision += 1
+        self._decode()
+
     def set_composition(self, text, cursor=None):
         """Lossless mixed-input counterpart of set_input; API 1.0 additive method."""
         with NATIVE_LOCK:
-            self._check()
-            text = composition_text(text)
-            cursor = len(text) if cursor is None else integer(cursor, 'cursor', 0, len(text))
-            self._composition = True
-            self.raw, self.cursor = text, cursor
-            self.revision += 1
-            self._decode()
+            self._set_composition(text, cursor)
             return self._state()
+
+    def _convert_for_platform(self, text, cursor, limit):
+        """Capture display texts and their engine revision under the same lock."""
+        with NATIVE_LOCK:
+            self._set_composition(text, cursor)
+            # A fresh composition has no selected prefix. Composer.render()
+            # supplies the text for every row, including literal/partial ones.
+            prefix = f"{self._nonce}:{self.revision}:"
+            texts = [row['text'] for row in (self._order or ())[:limit]]
+            return self.raw, self.cursor, prefix, texts, literal_key(self.raw, self.cursor, '1')
 
     def input_text(self, text):
         """Insert literal-capable text at the raw cursor (digits are never selectors)."""

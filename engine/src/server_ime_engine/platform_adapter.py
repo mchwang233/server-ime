@@ -10,6 +10,7 @@ from .core import Engine
 
 # platform/server_ime/controller.py v1 accepts at most 200 candidates.
 PLATFORM_CANDIDATE_LIMIT = 200
+_INDICES = tuple(map(str, range(PLATFORM_CANDIDATE_LIMIT)))
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,8 @@ class PlatformSession:
     backend_id = "libpinyin-2.6.0-api1"
     deterministic = False
 
-    def __init__(self, config=None, **engine_options):
+    def __init__(self, config=None, *, candidate_type=Candidate, **engine_options):
+        self._candidate_type = candidate_type
         self._engine = Engine(**engine_options)
         try:
             self._session = self._engine.create_session(config=config)
@@ -46,6 +48,9 @@ class PlatformSession:
             self._engine.close()
             raise
         self.context = None
+        # Optional port extension. The platform still owns focus and key effects.
+        native = getattr(self._engine._libime, "rust", None)
+        self.route_key = native.route_key if native else None
 
     def set_context(self, context):
         self._session.set_context(private=getattr(context, "private", False),
@@ -60,13 +65,20 @@ class PlatformSession:
         return self._engine.capabilities()
 
     def convert(self, composition, cursor):
-        state = self._session.set_composition(composition, cursor)
-        # The engine's annotations name its internal candidate kinds (整句, 分段, 原文);
-        # the candidate window shows only the text, like the Windows 11 IME.
-        candidates = [Candidate(item["id"], item["text"], "")
-                      for item in self._session.candidate_list(PLATFORM_CANDIDATE_LIMIT)]
-        return Conversion(state["preedit"]["text"], state["preedit"]["cursor"], tuple(candidates),
-                          state['composition']['literal_digits'])
+        return self.convert_display(composition, cursor, None)
+
+    def convert_display(self, composition, cursor, prepare):
+        """Optional product display port. Public convert() still returns plain rows."""
+        raw, pos, prefix, texts, literal = self._session._convert_for_platform(
+            composition, cursor, PLATFORM_CANDIDATE_LIMIT)
+        if prepare is not None:
+            native = getattr(self._session._libime, "rust", None)
+            batch = native.display(prefix, texts) if native else None
+            if batch is not None:
+                ids, encoded = batch
+                return prepare(raw, pos, ids, texts, literal, encoded)
+        ids = map(prefix.__add__, _INDICES)
+        return Conversion(raw, pos, tuple(map(self._candidate_type, ids, texts)), literal)
 
     def select(self, candidate_id):
         state = self._session.select(candidate_id)

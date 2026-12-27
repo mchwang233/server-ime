@@ -8,6 +8,8 @@ import ctypes as C
 import re
 from pathlib import Path
 
+from . import rust_backend
+
 LIBRARIES = ("libFcitx5Utils.so.2", "libIMECore.so.0", "libIMEPinyin.so.0")
 DATA = ("sc.dict", "extb.dict", "zh_CN.lm", "zh_CN.lm.predict")
 MAX_CANDIDATES = 200
@@ -119,6 +121,7 @@ class Libime:
                 ("sime_known", I, [P, S])):
             function = getattr(lib, name)
             function.restype, function.argtypes = restype, argtypes
+        self.rust = rust_backend.load(lib)
         data = root / "data"
         self.ime = lib.sime_open(str(data / "sc.dict").encode(), str(data / "extb.dict").encode(),
                                  str(data / "zh_CN.lm").encode(), 2)
@@ -142,12 +145,21 @@ class Libime:
     def decode(self, context, raw, fuzzy_flags):
         """[(text, end, reading)] for raw: end is how much of raw the candidate covers."""
         count = self.lib.sime_decode(context, raw.encode("ascii"), 0, fuzzy_flags)
+        count = min(max(count, 0), MAX_CANDIDATES)
+        if count and self.rust is not None:
+            rows = self.rust.candidates(context, count, len(raw))
+            if rows is not None:
+                return rows
+        return self.scalar_candidates(context, count, len(raw))
+
+    def scalar_candidates(self, context, count, input_len):
+        """Read a live, already decoded batch under NATIVE_LOCK."""
         result = []
-        for i in range(min(max(count, 0), MAX_CANDIDATES)):
+        for i in range(count):
             text = self.lib.sime_text(context, i).decode()
             end = self.lib.sime_end(context, i)
             reading = self.lib.sime_pinyin(context, i).decode()
-            if text and 0 < end <= len(raw):
+            if text and 0 < end <= input_len:
                 result.append((text, end, reading))
         return result
 

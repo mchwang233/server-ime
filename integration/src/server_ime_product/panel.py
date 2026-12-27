@@ -15,13 +15,24 @@ class ProductPanel(CandidatePanel):
         self.settings = view['settings']
         self.config_revision = view['revision']
         super().__init__(config.panel_options(self.settings), client)
-        self.window.connect('size-allocate', lambda *_: self.place())
 
     def update_settings(self, view):
         self.settings = view['settings']
         self.config_revision = view['revision']
-        self.margin = self.settings['panel']['edge_margin']
         self.set_options(config.panel_options(self.settings))
+
+    def _configure_hints(self):
+        bindings = keymap.validate_shortcuts(self.settings['shortcuts'])[2]
+        toggle = bindings['toggle_mode'].describe()
+        self.badge_button.set_tooltip_text(toggle + '：中英切换')
+        suffix = ' · ' + bindings['commit_raw'].describe() + ' 原文 · ' + toggle + ' 中英'
+        self._hints = ('数字/单击选词' + suffix, '数字输入 · ↑↓/单击选词' + suffix)
+
+    def _notice(self, state, feedback):
+        self.hints.set_text(self._hints[bool(state.get('literal_digits'))])
+        if state.get('error'):
+            return '输入异常，可回车提交原文' if state['preedit']['visible'] else '输入服务暂不可用'
+        return feedback
 
     def render(self, state, feedback=''):
         # The badge/backend label alone is not a reason to keep a popup mapped.
@@ -32,24 +43,9 @@ class ProductPanel(CandidatePanel):
                        state.get('candidate_visible') or state.get('error')))
             if not useful:
                 self.context_id = state.get('context_id')
-                self.snapshot, self.rows = state, []
-                self.window.hide()
+                self._hide(state)
                 return
         super().render(state, feedback)
-        if not state or not state.get('focused') or not state.get('enabled'):
-            return
-        self.status.set_text(('输入异常，可回车提交原文' if state['preedit']['visible'] else
-                             '输入服务暂不可用') if state['error'] else '中文输入')
-        bindings = keymap.validate_shortcuts(self.settings['shortcuts'])[2]
-        self.badge_button.set_tooltip_text(bindings['toggle_mode'].describe() + '：中英切换')
-        digit_hint = '数字输入 · ↑↓/单击选词' if state.get('literal_digits') else '数字/单击选词'
-        self.hints.set_text(digit_hint + ' · ' + bindings['commit_raw'].describe() + ' 原文 · ' +
-                            bindings['toggle_mode'].describe() + ' 中英')
-        # Product labels replace the base panel's labels after its first fit.
-        # Fit the final text too. The base viewport retains the complete logical
-        # page and exposes its scrollbar when the row does not fit.
-        self._fit_to_screen()
-        GLib.idle_add(self.place)
 
     def _widget_geometry(self, widget):
         if not self.window.get_visible() or not widget or not widget.get_mapped():
@@ -93,7 +89,7 @@ class ProductPanel(CandidatePanel):
 
 
 def run_panel(args):
-    rpc, state = Client(), StateClient()
+    rpc, state = Client(), StateClient(selection_via_signal=True)
     panel = ProductPanel(rpc.call('get'), state)
     rpc.subscribe(panel.update_settings)
     from .tray import ModeTray

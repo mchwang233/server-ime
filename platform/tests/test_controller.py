@@ -83,6 +83,32 @@ class ControllerTests(unittest.TestCase):
         self.c.key(ord('2'), 0, 0)
         self.assertEqual(self.commits, ["妮"])
 
+    def test_candidate_snapshots_preserve_all_pages_and_isolate_changes(self):
+        self.c.page_size = 1
+        self.backend.convert = lambda raw, pos: Conversion(raw, pos, (
+            Candidate("a", "你", "nǐ"), Candidate("b", "呢")))
+        self.type("ni")
+        expected = [{"id": "a", "text": "你", "annotation": "nǐ", "index": 0},
+                    {"id": "b", "text": "呢", "annotation": "", "index": 1}]
+        first = self.c.snapshot()
+        self.assertEqual(first["candidates"], expected)
+        first["candidates"][0]["text"] = "changed"
+        self.c.key(PAGE_DOWN, 0, 0)
+        self.assertEqual(self.states[-1]["page_start"], 1)
+        self.assertEqual(self.states[-1]["candidates"], expected)
+        self.c.set_content_type(8, 0)
+        self.assertEqual(self.states[-1]["candidates"], [])
+        self.assertFalse(self.states[-1]["candidate_visible"])
+
+    def test_frozen_rows_reused_and_mutable_rows_detached(self):
+        frozen = Candidate("a", "你")
+        other = SimpleNamespace(id="b", text="呢", annotation="")
+        self.backend.convert = lambda raw, pos: Conversion(raw, pos, (frozen, other))
+        self.type("ni")
+        other.text = "changed"
+        self.assertIs(self.c.conversion.candidates[0], frozen)
+        self.assertEqual(self.c.conversion.candidates[1].text, "呢")
+
     def test_stale_candidate_and_duplicate_action_rejected(self):
         self.type("ni")
         revision = self.c.revision

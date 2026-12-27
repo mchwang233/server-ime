@@ -62,8 +62,12 @@ def layout_of(options):
     return value if value in LAYOUTS else "horizontal"
 
 
+def _events_enabled():
+    return os.environ.get("SERVER_IME_UI_EVENTS") == "1"
+
+
 def _emit(event):
-    if os.environ.get("SERVER_IME_UI_EVENTS") == "1":
+    if _events_enabled():
         sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
@@ -98,7 +102,9 @@ class CandidatePanel:
         self._reveal_serial = 0      # 每次 render 递增
         self._settled_serial = 0     # 已经按真实 allocation 核对过高亮的 render
         self._layout_signature = None
+        self._awaiting_layout = False
         self._build()
+        self._configure_hints()
 
     # ---------------------------------------------------------------- 构建
     def _build(self):
@@ -113,7 +119,7 @@ class CandidatePanel:
         self.window.get_style_context().add_class("ime-panel")
         self.window.connect("destroy", Gtk.main_quit)
         # Re-place once the window takes its new size (wider or narrower page).
-        self.window.connect("size-allocate", lambda *_: self.rows and self.window.get_visible() and self._place())
+        self.window.connect("size-allocate", lambda *_: self.window.get_visible() and self._place())
         # 有合成器时用透明窗口画圆角卡片和阴影；否则退回普通方角面板。
         screen = Gdk.Screen.get_default()
         visual = screen.get_rgba_visual() if screen else None
@@ -123,10 +129,10 @@ class CandidatePanel:
             self.window.set_app_paintable(True)
             self.window.get_style_context().add_class("ime-translucent")
 
-        css = Gtk.CssProvider()
-        css.load_from_data(_css(self.font_scale).encode("utf-8"))
+        self._css = Gtk.CssProvider()
+        self._css.load_from_data(_css(self.font_scale).encode("utf-8"))
         Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Gdk.Screen.get_default(), self._css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.outer.get_style_context().add_class("ime-card")
@@ -220,34 +226,71 @@ class CandidatePanel:
         self.window.move(self.margin, self.margin)
 
     # ---------------------------------------------------------------- 渲染
+    def _configure_hints(self):
+        bindings = keymap.validate_shortcuts(_shortcuts_from_env())[2]
+        self.hints.set_text(" · ".join([
+            f"{bindings['move_prev'].describe()}/{bindings['move_next'].describe()} 选择",
+            f"{bindings['page_prev'].describe()}/{bindings['page_next'].describe()} 翻页",
+            "数字或单击选词", f"{bindings['cancel'].describe()} 取消",
+            f"{bindings['toggle_mode'].describe()} 中英"]))
+
     def set_options(self, options):
+        old_layout, old_scale = self.layout, self.font_scale
         self.font_scale = float(options.get("font_scale", self.font_scale))
         self.max_visible = int(options.get("max_visible", self.max_visible))
         self.show_page_info = bool(options.get("show_page_info", self.show_page_info))
         self.show_hints = bool(options.get("show_hints", self.show_hints))
+        self.margin = int(options.get("edge_margin", self.margin))
         self.layout = layout_of({**options, "layout": options.get("layout", self.layout)})
-        self.rows_box.set_orientation(self._orientation())
-        css = Gtk.CssProvider()
-        css.load_from_data(_css(self.font_scale).encode("utf-8"))
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if self.layout != old_layout:
+            self._trim_rows(0)  # Cell spacing and style depend on the orientation.
+            self.rows_box.set_orientation(self._orientation())
+        if self.font_scale != old_scale:
+            self._css.load_from_data(_css(self.font_scale).encode("utf-8"))
+        self._configure_hints()
         if self.snapshot:
             self.render(self.snapshot)
 
+    def _hide(self, snapshot):
+        self.snapshot = snapshot
+        self.window.hide()
+        self._trim_rows(0)
+        self.pinyin.set_text("")
+        self._awaiting_layout = False
+
+    def _notice(self, snapshot, feedback):
+        parts = []
+        if snapshot.get("direct_input"):
+            parts.append("直接输入（不转换）")
+        if snapshot.get("error"):
+            parts.append("错误：" + str(snapshot["error"]))
+        if feedback:
+            parts.append(feedback)
+        return " · ".join(parts)
+
     def render(self, snapshot, feedback=""):
         if snapshot is None:
-            self.snapshot = None
-            self.rows = []
-            self.window.hide()
+            self._hide(None)
             return
         context = snapshot.get("context_id")
         if not snapshot.get("focused") or not snapshot.get("enabled"):
             # 只有当前面板对应的上下文失焦时才收起；其它上下文的快照不抢显示。
             if context == getattr(self, "context_id", None):
-                self.snapshot = snapshot
-                self.rows = []
-                self.window.hide()
+                self._hide(snapshot)
             return
+        # The application reports a new caret after laying out the preedit.
+        # Clicks must use this revision even though the page is unchanged.
+        previous = self.snapshot
+        if (previous and self.window.get_visible() and feedback == self.last_feedback
+                and snapshot.get("cursor_rect") != previous.get("cursor_rect")
+                and snapshot == dict(previous, cursor_rect=snapshot.get("cursor_rect"),
+                                     revision=snapshot.get("revision"))):
+            self.snapshot = snapshot
+            self._place()
+            return
+        if context != getattr(self, "context_id", None):
+            # An old window's queued click must never target another application.
+            self._trim_rows(0)
         self.context_id = context
         self.snapshot = snapshot
         self.last_feedback = feedback
@@ -255,20 +298,11 @@ class CandidatePanel:
         self._reveal_serial += 1
         mode = snapshot.get("mode", "zh")
         self.badge.set_text("中" if mode == "zh" else "英")
-        status = snapshot.get("status") or ""
-        if snapshot.get("direct_input"):
-            status = "直接输入（不转换）"
-        parts = [status] if status else []
-        if snapshot.get("error"):
-            parts.append("错误：" + str(snapshot["error"]))
-        if feedback:
-            parts.append(feedback)
         # 正常输入时不显示状态行（和 Windows 11 一样只有候选）；
         # 直接输入、出错或有操作反馈时才显示。
-        notice = [p for p in parts if p != (snapshot.get("status") or "")]
-        self.status.set_text(" · ".join(notice))
+        self.status.set_text(self._notice(snapshot, feedback))
 
-        candidates = list(snapshot.get("candidates") or [])
+        candidates = snapshot.get("candidates") or []
         page_size = max(1, int(snapshot.get("page_size", 5)))
         start = int(snapshot.get("page_start", 0))
         selected = int(snapshot.get("selected_index", 0))
@@ -280,25 +314,18 @@ class CandidatePanel:
         self.prev_button.set_sensitive(start > 0)
         self.next_button.set_sensitive(start + page_size < len(candidates))
 
-        for child in self.rows_box.get_children():
-            self.rows_box.remove(child)
-        self.rows = []
         self.dropped = []
         page = candidates[start:start + page_size]
+        self._trim_rows(len(page))
         for offset, candidate in enumerate(page):
-            row = self._row(offset, candidate, selected - start)
+            if offset == len(self.rows):
+                row = self._row(offset)
+                self.rows_box.pack_start(row["widget"], False, False, 0)
+                self.rows.append(row)
+                row["widget"].show_all()
+            row = self.rows[offset]
+            self._update_row(row, candidate, offset == selected - start)
             row["index"] = candidate.get("index", start + offset)
-            row["selected"] = offset == selected - start
-            self.rows_box.pack_start(row["widget"], False, False, 0)
-            self.rows.append(row)
-        self.scroller.set_visible(visible)
-        self.hints.set_visible(bool(self.show_hints))
-        bindings = keymap.validate_shortcuts(_shortcuts_from_env())[2]
-        self.hints.set_text(" · ".join([
-            f"{bindings['move_prev'].describe()}/{bindings['move_next'].describe()} 选择",
-            f"{bindings['page_prev'].describe()}/{bindings['page_next'].describe()} 翻页",
-            f"数字或单击选词", f"{bindings['cancel'].describe()} 取消",
-            f"{bindings['toggle_mode'].describe()} 中英"]))
         # Nothing to choose and nothing to tell: no window at all (no lone 中 box
         # between a commit and the next suggestions, which looked like a flash).
         if not visible and not self.status.get_text():
@@ -306,7 +333,6 @@ class CandidatePanel:
         else:
             # Lay out and place before mapping, so the window never shows at the
             # previous page's size or position.
-            self.outer.show_all()
             self.scroller.set_visible(visible)
             self.hints.set_visible(bool(self.show_hints) and visible)
             self.header.set_visible(bool(self.status.get_text()) or not visible)
@@ -318,25 +344,32 @@ class CandidatePanel:
             self.pinyin.set_visible(visible and bool(preedit))
             if visible:
                 self._fit_to_screen()
+                # A reused widget may still have the preceding page's allocation.
+                # Wait for GTK to assign positions before scrolling to the highlight.
+                self._awaiting_layout = True
+                self.rows_box.queue_allocate()
             self._place()
             self.window.show()
         # 滚动不在这里做：新行还没有 allocation，按 1px 占位会把视口误滚到页首。
         # 空闲回调先兜一次，真正的尺寸分配（size-allocate）还会再排一次。
         self._schedule_reveal()
-        _emit({"event": "render", "context": snapshot.get("context_id"),
-               "revision": snapshot.get("revision"), "mode": mode,
-               "page_start": start, "page_size": page_size, "page_count": page_count,
-               "selected": selected, "visible": visible, "candidates": len(candidates),
-               "layout": self.layout, "metrics": self.metrics(),
-               "status": self.status.get_text(), "feedback": feedback})
+        if _events_enabled():
+            _emit({"event": "render", "context": snapshot.get("context_id"),
+                   "revision": snapshot.get("revision"), "mode": mode,
+                   "page_start": start, "page_size": page_size, "page_count": page_count,
+                   "selected": selected, "visible": visible, "candidates": len(candidates),
+                   "layout": self.layout, "metrics": self.metrics(),
+                   "status": self.status.get_text(), "feedback": feedback})
 
-    def _row(self, offset, candidate, selected_offset):
+    def _trim_rows(self, count):
+        while len(self.rows) > count:
+            self.rows_box.remove(self.rows.pop()["widget"])
+
+    def _row(self, offset):
         box = Gtk.EventBox()
         box.get_style_context().add_class("ime-row")
         if self.layout == "horizontal":
             box.get_style_context().add_class("ime-cell")
-        if offset == selected_offset:
-            box.get_style_context().add_class("ime-row-selected")
         inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                         spacing=6 if self.layout == "horizontal" else 8)
         # GtkEventBox ignores CSS padding; the cell's inner space is set here.
@@ -349,11 +382,10 @@ class CandidatePanel:
         accent.get_style_context().add_class("ime-accent")
         accent.set_size_request(3, -1)
         accent.set_valign(Gtk.Align.CENTER)
-        accent.set_opacity(1.0 if offset == selected_offset else 0.0)
         index = Gtk.Label(label=f"{offset + 1}")
         index.get_style_context().add_class("ime-index")
         index.set_xalign(1.0)
-        text = Gtk.Label(label=candidate.get("text", ""))
+        text = Gtk.Label()
         text.get_style_context().add_class("ime-text")
         text.set_xalign(0.0)
         # 省略只在显示层：标签文字保持完整候选，rows[i]["text"]/["id"] 也保持引擎原值。
@@ -362,21 +394,44 @@ class CandidatePanel:
         inner.pack_start(accent, False, False, 0)
         inner.pack_start(index, False, False, 0)
         inner.pack_start(text, True, True, 0)
-        annotation = candidate.get("annotation") or ""
-        note = None
-        if annotation and annotation != candidate.get("text"):
-            note = Gtk.Label(label=annotation)
-            note.get_style_context().add_class("ime-annotation")
-            note.set_ellipsize(Pango.EllipsizeMode.END)
-            note.set_single_line_mode(True)
-            inner.pack_start(note, False, False, 0)
         box.add(inner)
-        box.connect("button-press-event", self._on_row_click, candidate.get("id"))
+        box.connect("button-press-event", self._on_row_click, offset)
         # 行自己的分配完成后再核对一次：视口宽度不变、只有候选内容变短时也收得到信号。
         box.connect("size-allocate", self._on_layout_changed)
-        return {"id": candidate.get("id"), "text": candidate.get("text"),
-                "widget": box, "text_widget": text, "note_widget": note,
-                "label_text": text.get_text(), "annotation": annotation}
+        return {"widget": box, "text_widget": text, "note_widget": None,
+                "accent": accent, "selected": None}
+
+    @staticmethod
+    def _update_row(row, candidate, selected):
+        row["id"] = candidate.get("id")
+        if row["selected"] != selected:
+            row["selected"] = selected
+            style = row["widget"].get_style_context()
+            if selected:
+                style.add_class("ime-row-selected")
+            else:
+                style.remove_class("ime-row-selected")
+            row["accent"].set_opacity(1.0 if selected else 0.0)
+        text = candidate.get("text", "")
+        annotation = candidate.get("annotation") or ""
+        if text == row.get("text") and annotation == row.get("annotation"):
+            return
+        row["text"] = row["label_text"] = text
+        row["annotation"] = annotation
+        row["text_widget"].set_text(text)
+        note = row["note_widget"]
+        if annotation and annotation != text:
+            if note is None:
+                note = row["note_widget"] = Gtk.Label()
+                note.get_style_context().add_class("ime-annotation")
+                note.set_ellipsize(Pango.EllipsizeMode.END)
+                note.set_single_line_mode(True)
+                row["widget"].get_child().pack_start(note, False, False, 0)
+            note.set_text(annotation)
+            note.show()
+        elif note is not None:
+            note.hide()
+            note.set_text("")
 
     # ---------------------------------------------------------------- 尺寸
     def _orientation(self):
@@ -488,13 +543,15 @@ class CandidatePanel:
                 int(adj.get_upper()) if adj else 0,
                 len(self.rows))
 
-    def _on_layout_changed(self, *_args):
+    def _on_layout_changed(self, widget, *_args):
         """控件拿到新的分配后，排一次“布局稳定”后的核对。
 
         只对真正改变了几何/滚动范围的事件重排：用户拖动滚动条也会触发
         `size-allocate`，但页大小与滚动范围不变，不能把视口拽回高亮项。
         render 还没完成第一次真实分配核对时（serial 不等）也必须重排。
         """
+        if widget is self.rows_box:
+            self._awaiting_layout = False
         if not self.window.get_visible():
             return
         signature = self._viewport_signature()
@@ -518,13 +575,14 @@ class CandidatePanel:
         这里不做固定等待——只认 GTK 的实际分配结果。
         """
         self._reveal_scheduled = False
-        if self.window.get_visible():
+        if self.window.get_visible() and not self._awaiting_layout:
             self._clamp_scroll()
             revealed = self._reveal_selected()
             if revealed is not None:
                 # 只有拿到真实分配并核对过，才算这次 render 的布局稳定了。
                 self._settled_serial = self._reveal_serial
-        self._report()
+        if _events_enabled():
+            self._report()
         return False
 
     # ---------------------------------------------------------------- 滚动视口
@@ -649,9 +707,11 @@ class CandidatePanel:
                            "scrollbar_visible": scrollable}}
 
     # ---------------------------------------------------------------- 交互
-    def _on_row_click(self, widget, event, candidate_id):
-        if event.button == 1:
-            self.select(candidate_id)
+    def _on_row_click(self, widget, event, offset):
+        # A cell belongs to a page position. Its candidate may change on every key.
+        if (event.button == 1 and offset < len(self.rows)
+                and self.rows[offset]["widget"] is widget and self.window.get_visible()):
+            self.select(self.rows[offset]["id"])
             return True
         return False
 
@@ -808,7 +868,7 @@ def main(argv=None):
     settings, errors, path = load(args.config, caps=caps)
     for error in errors:
         print(f"配置问题：{error['message']}", file=sys.stderr)
-    panel = CandidatePanel(panel_options(settings), Client())
+    panel = CandidatePanel(panel_options(settings), Client(selection_via_signal=True))
     _emit({"event": "ready", "config": str(path), "capabilities": caps.summary(),
            "panel": panel.geometry()})
 

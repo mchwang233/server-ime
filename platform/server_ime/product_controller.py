@@ -1,5 +1,5 @@
 """Product key policy. employee_id=platform; conversion stays engine-owned."""
-from .controller import (Controller, RELEASE, SHORTCUT, CONTROL, SHIFT, TAB,
+from .controller import (Controller, RELEASE, SHORTCUT, SHIFT, TAB, RETURN, KP_ENTER,
                          LEFT, RIGHT, HOME, END, UP, DOWN, PAGE_UP, PAGE_DOWN, ESCAPE)
 from .port import Candidate, Conversion
 from ime_interface import keymap
@@ -12,9 +12,39 @@ SHIFT_KEYS = frozenset((0xFFE1, 0xFFE2))  # Shift_L, Shift_R
 PREDICTIONS = 10  # next words offered after a commit (two pages of five)
 
 
+# Same result codes as engine/native/rust/src/keys.rs. Printable ASCII
+# inserts text and negative values select candidate (-result - 1).
+DEFAULT, COMMIT_RAW, CANCEL_PASS = 0, 1, 2
+HIGHLIGHT = 0x100  # Add the absolute index of the new highlight.
+KP_DECIMAL, KP_0, KP_9 = 0xFFAE, 0xFFB0, 0xFFB9
+
+
+def route_key(key, shifted, commit_key, composing, literal_digits, selected, page_size, count):
+    """Fallback for sessions without the native key router."""
+    if key in (RETURN, KP_ENTER):
+        if shifted or key != commit_key:
+            return CANCEL_PASS
+        return COMMIT_RAW if composing else DEFAULT
+    if KP_0 <= key <= KP_9:
+        return key - KP_0 + ord('0')
+    if key == KP_DECIMAL and composing:
+        return ord('.')
+    if composing and count and key in (UP, DOWN, PAGE_UP, PAGE_DOWN):
+        step = page_size if key in (PAGE_UP, PAGE_DOWN) else 1
+        delta = -step if key in (UP, PAGE_UP) else step
+        return HIGHLIGHT + max(0, min(selected + delta, count - 1))
+    if ord('1') <= key <= ord('9') and composing and not shifted and not literal_digits:
+        offset = key - ord('1')
+        index = selected // page_size * page_size + offset
+        if offset < page_size and index < count:
+            return -1 - index
+    return key if 0x21 <= key <= 0x7e else DEFAULT
+
+
 class ProductController(Controller):
     def __init__(self, *args, settings, config_revision=1, **kwargs):
         super().__init__(*args, **kwargs)
+        self._route_key = getattr(self.session, 'route_key', None) or route_key
         # Next-word suggestions after a commit: the texts committed in this
         # context since its last pause (never stored), and whether the shown
         # candidates are suggestions rather than conversions.
@@ -39,6 +69,8 @@ class ProductController(Controller):
         _, errors, self.bindings = keymap.validate_shortcuts(settings['shortcuts'])
         if errors:
             raise ValueError(errors)
+        # The only configurable choice in keymap-v1 is Return vs KP_Enter.
+        self.commit_key = self.bindings['commit_raw'].keyval()
         self.prediction = bool(settings['input'].get('prediction', False))
         self.shift_toggle = bool(settings['input'].get('shift_toggle', True))
         p = settings['punctuation']
@@ -46,8 +78,8 @@ class ProductController(Controller):
         if emit:
             self.reset()
 
-    def snapshot(self):
-        state = super().snapshot()
+    def snapshot(self, *, _display=False):
+        state = super().snapshot(_display=_display)
         state['configuration_revision'] = getattr(self, 'config_revision', 1)
         state['candidate_presentation'] = 'custom'
         return state
@@ -208,46 +240,37 @@ class ProductController(Controller):
             handled = self.predicting_key(keyval, state)
             if handled is not None:
                 return handled
-        # Reject extra modifiers before resolving UI bindings (Num/Caps Lock
-        # remain harmless). All supported bindings are validated by interface.
-        if state & (SHORTCUT & ~CONTROL):
-            return super().key(keyval, keycode, state)
-        # Platform owns exact modifier matching. Consume Binding objects,
-        # since the UI convenience resolver also matches unmodified Space.
-        action = None
-        modifiers = state & (SHIFT | SHORTCUT)
-        for name, binding in self.bindings.items():
-            if binding.digit_range:
-                low, high = binding.digit_range
-                if not modifiers and ord(str(low)) <= keyval <= ord(str(high)):
-                    action = name
-            elif keyval == binding.keyval() and modifiers == binding.modifier_bits():
-                action = name
-            if action:
-                break
-        if action == 'toggle_mode':
-            return self.set_mode('en' if self.mode == 'zh' else 'zh')
+        # The base controller handles exact Ctrl+Space and shortcut modifiers.
         if state & SHORTCUT or self.mode == 'en':
             return super().key(keyval, keycode, state)
-        if action == 'commit_raw' and self.composition:
-            self.commit_raw()
-            return True
-        # Respect the configured Return/KP_Enter choice, including the unbound key.
-        if keyval in {0xFF0D, 0xFF8D} and action != 'commit_raw':
-            self.reset()
-            return False
         if keyval in {LEFT, RIGHT, HOME, END, TAB}:
             self.punctuation.reset_pairs()
-        # Keypad digits explicitly insert text even at an ambiguous pinyin
-        # boundary; top-row digits continue to select there. No mode toggle.
-        if 0xFFB0 <= keyval <= 0xFFB9:
-            return self.insert_text(str(keyval - 0xFFB0))
-        if keyval == 0xFFAE and self.composition:  # KP_Decimal
-            return self.insert_text('.')
-        # Sentence stops finish pinyin; other composition symbols keep their
-        # literal role in addresses, versions and mixed fragments.
-        char = chr(keyval) if 0x21 <= keyval <= 0x7e else ''
-        if self.ends_pinyin(char):
+
+        candidates = self.conversion.candidates
+        literal = self.conversion.literal_digits
+        if not literal and ord('1') <= keyval <= ord('9') and candidates:
+            # Raw-only text such as "v" keeps the following digit in "v2.0".
+            literal = all(c.text == self.composition for c in candidates)
+        decision = self._route_key(keyval, bool(state & SHIFT), self.commit_key,
+                                   bool(self.composition), literal, self.selected,
+                                   self.page_size, len(candidates))
+        if decision == DEFAULT:
+            return super().key(keyval, keycode, state)
+        if decision == COMMIT_RAW:
+            self.commit_raw()
+            return True
+        if decision == CANCEL_PASS:
+            self.reset()
+            return False
+        if decision < 0:
+            return self.select(candidates[-decision - 1].id)
+        if decision >= HIGHLIGHT:
+            self.selected = decision - HIGHLIGHT
+            self.emit()
+            return True
+
+        char = chr(decision)
+        if keyval != KP_DECIMAL and self.ends_pinyin(char):
             return self.commit_sentence(char)
         if char in ASCII_SAFE and not self.composition:
             mapped = self.punctuation.map_char(char)
@@ -255,16 +278,4 @@ class ProductController(Controller):
                 self.commit(mapped)
                 return True
             return False
-        if char:
-            candidates = self.conversion.candidates
-            # A list containing only the original text has no conversion to
-            # select (e.g. "v" before "v2.0"); retain its following digit.
-            raw_only = bool(candidates) and all(c.text == self.composition for c in candidates)
-            if (action == 'select_digit' and self.composition
-                    and not self.conversion.literal_digits and not raw_only):
-                offset = keyval - ord('1')
-                index = self.selected // self.page_size * self.page_size + offset
-                if offset < self.page_size and index < len(candidates):
-                    return self.select(candidates[index].id)
-            return self.insert_text(char)
-        return super().key(keyval, keycode, state)
+        return self.insert_text(char)

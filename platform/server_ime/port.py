@@ -4,7 +4,7 @@ An engine factory creates one session per IBus engine instance. This interface
 intentionally contains no IBus/Gtk objects and no persistence policy.
 """
 from dataclasses import dataclass
-from typing import Protocol, Tuple
+from typing import NamedTuple, Protocol, Tuple
 
 
 @dataclass(frozen=True)
@@ -14,8 +14,8 @@ class InputContext:
     private: bool = False
 
 
-@dataclass(frozen=True)
-class Candidate:
+class Candidate(NamedTuple):
+    """Immutable display row, created up to 200 times per keystroke."""
     id: str
     text: str
     annotation: str = ""
@@ -27,6 +27,21 @@ class Conversion:
     cursor: int
     candidates: Tuple[Candidate, ...] = ()
     literal_digits: bool = False
+
+
+@dataclass(frozen=True)
+class DisplayConversion(Conversion):
+    """Product-only batch for a custom panel. Not part of the public v1 port."""
+    rows_json: str = ""
+
+    @classmethod
+    def from_native(cls, preedit, cursor, ids, texts, literal, encoded):
+        # The same encoder checks nonempty UTF-8 words and assigns an
+        # absolute, unique index to each ID before emitting the JSON.
+        rows = tuple(map(Candidate, ids, texts))
+        if len(rows) != len(texts):
+            raise ValueError("invalid display batch")
+        return cls(preedit, cursor, rows, literal, encoded)
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,5 @@
 """Behavioral checks against the real bundled backend (no conversion mocks)."""
+from base64 import urlsafe_b64decode
 import concurrent.futures
 import hashlib
 import json
@@ -7,6 +8,7 @@ import random
 import subprocess
 import sys
 import unittest
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -97,6 +99,14 @@ class ConversionTests(unittest.TestCase):
         state = self.s.edit(5, 11, "zhongguo")
         self.assertEqual("nihaozhongguo", state["preedit"]["text"])
         self.assertEqual(0, state["input"]["selected_length"])
+
+    def test_compact_candidate_ids_preserve_the_full_session_uuid(self):
+        state = self.s.input("ni")
+        for row in state["candidates"]["items"]:
+            token, revision, index = row["id"].split(":")
+            self.assertEqual(len(token), 22)
+            self.assertEqual(uuid.UUID(bytes=urlsafe_b64decode(token + "==")).version, 4)
+            self.assertEqual((int(revision), int(index)), (state["revision"], row["index"]))
 
     def test_ids_reject_stale_cross_session_and_recreated_session(self):
         state = self.s.input("nihao")

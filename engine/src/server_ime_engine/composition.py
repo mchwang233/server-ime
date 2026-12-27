@@ -4,6 +4,7 @@ SPDX-License-Identifier: GPL-3.0-or-later. All offsets are raw Unicode codepoint
 """
 from collections import OrderedDict
 from copy import deepcopy
+from itertools import islice
 import re
 
 from . import english
@@ -82,58 +83,68 @@ class Composer:
             self.cache.move_to_end(key)
             return self.cache[key]
         d = self.prepare(raw)
-        items = []
-        for index in range(min(200, d.total)):
-            item = d._candidate(index)
-            source = d._order[index] if d._order is not None else index
-            full = item['kind'] == 'sentence' and (d.parsed == len(d.raw) or isinstance(source, dict))
-            reading = (source.get('pinyin') if isinstance(source, dict) else
-                       d._n.reading(d._instance, d.parsed, d.raw)) if full else None
-            items.append({'text': item['text'], 'annotation': item['annotation'],
-                          'full': full, 'reading': reading, 'index': index,
-                          'kind': item['kind']})
+        # libime already returns self-contained rows. Each decode replaces
+        # the order, so the bounded fragment cache can read them directly.
+        # Never cache a libpinyin instance/index pair across decodes.
+        if d._libime and d._order is not None:
+            items = d._order[:200]
+        else:
+            items = []
+            for index in range(min(200, d.total)):
+                source = d._order[index] if d._order is not None else index
+                if isinstance(source, dict):
+                    items.append(source)
+                    continue
+                item = d._candidate(index)
+                full = item['kind'] == 'sentence' and d.parsed == len(d.raw)
+                reading = d._n.reading(d._instance, d.parsed, d.raw) if full else None
+                items.append({'text': item['text'], 'annotation': item['annotation'],
+                              'pinyin': reading, 'candidate_kind': 'sentence' if full else 'phrase'})
         self.cache[key] = items
         while len(self.cache) > 16:
             self.cache.popitem(last=False)
         return items
 
+    def sentences(self, raw):
+        # Personal phrases and spelling repairs have no candidate_kind.
+        return (r for r in self.decode(raw) if r.get('candidate_kind', 'sentence') == 'sentence')
+
     @staticmethod
     def unit(text, reading):
         return [{'text': text, 'pinyin': reading}] if reading else []
 
-    def choices(self, fragment):
+    def choices(self, fragment, boundaries=None):
         raw = fragment['text']
         literal = {'text': raw, 'units': [], 'annotation': '原文'}
         if fragment['kind'] == 'literal':
             return [literal]
-        candidates = self.decode(raw)
-        full = [r for r in candidates if r['full']][:5]
-        complete = self.owner.config.schema == 'double_pinyin' or split(raw.replace('ü', 'v')) is not None
+        full = islice(self.sentences(raw), 5)
+        complete = self.owner.config.schema == 'double_pinyin' or (
+            boundaries[0] if boundaries is not None else split(raw.replace('ü', 'v')) is not None)
         # Incomplete/English-looking sequences keep an explicit literal choice.
         # Valid spellings and the documented correction rules remain selectable.
-        readings = [dict(text=r['text'], units=self.unit(r['text'], r['reading']),
-                         annotation=r['annotation']) for r in full
-                    if complete or r['annotation'].startswith('纠错') or r['annotation'] == '用户短语']
+        readings = []
+        for r in full:
+            annotation = self.decoder._annotation(r)
+            if complete or annotation.startswith('纠错') or annotation == '用户短语':
+                readings.append(dict(text=r['text'], units=self.unit(r['text'], r.get('pinyin')),
+                                     annotation=annotation))
         choices = readings + [literal]
         if not complete and self.owner.config.schema == 'full_pinyin' and len(raw) >= 6:
             # Ambiguous uninterrupted lowercase input: offer bounded prefix/suffix
             # combinations at grammatical syllable boundaries, without word lists.
-            prefixes, suffixes = [], []
-            for i in range(len(raw)-2, 3, -1):
-                if split(raw[:i]) is not None:
-                    prefixes.append((raw[:i], raw[i:], True))
-                    if len(prefixes) == 2:
-                        break
-            for i in range(2, len(raw)-3):
-                if split(raw[i:]) is not None:
-                    suffixes.append((raw[i:], raw[:i], False))
-                    if len(suffixes) == 2:
-                        break
+            if boundaries is None:
+                left = (i for i in range(len(raw)-2, 3, -1) if split(raw[:i]) is not None)
+                right = (i for i in range(2, len(raw)-3) if split(raw[i:]) is not None)
+            else:
+                _, _, left, right = boundaries
+            prefixes = [(raw[:i], raw[i:], True) for i in islice(left, 2)]
+            suffixes = [(raw[i:], raw[:i], False) for i in islice(right, 2)]
             for pinyin, rest, prefix in prefixes + suffixes:
-                found = next((r for r in self.decode(pinyin) if r['full']), None)
+                found = next(self.sentences(pinyin), None)
                 if found:
                     choices.append({'text': found['text'] + rest if prefix else rest + found['text'],
-                                    'units': self.unit(found['text'], found['reading']),
+                                    'units': self.unit(found['text'], found.get('pinyin')),
                                     'annotation': '拼音 + 原文 · 有歧义'})
         return choices
 
@@ -142,7 +153,12 @@ class Composer:
         fragments = spans(owner.raw[owner.offset:], owner.offset)
         if not fragments:
             return []
-        choices = [self.choices(p) for p in fragments]
+        # The same syllable boundaries drive both mixed choices and English
+        # placement. Keep ü in Python: only the complete check maps it to v.
+        rust = getattr(owner._libime, 'rust', None)
+        plans = [rust.boundaries(p['text']) if rust is not None and p['kind'] == 'pinyin'
+                 and p['text'].isascii() else None for p in fragments]
+        choices = [self.choices(p, plan) for p, plan in zip(fragments, plans)]
         rows = []
         def combined(parts):
             rows.append({'text': ''.join(p['text'] for p in parts), 'kind': 'composition',
@@ -164,15 +180,16 @@ class Composer:
         first = fragments[0]
         native_rows = []
         if first['kind'] == 'pinyin':
-            for item in self.decode(first['text']):
-                if len(fragments) == 1 and item['full']:
+            for index, item in enumerate(self.decode(first['text'])):
+                annotation = item.get('annotation') or self.decoder._annotation(item)
+                if len(fragments) == 1 and item.get('candidate_kind', 'sentence') == 'sentence':
                     native_rows.append({'text': item['text'], 'kind': 'composition',
-                                        'annotation': item['annotation'], 'candidate_kind': item['kind'],
-                                        'end': len(owner.raw), 'units': self.unit(item['text'], item['reading'])})
+                                        'annotation': annotation, 'candidate_kind': 'sentence',
+                                        'end': len(owner.raw), 'units': self.unit(item['text'], item.get('pinyin'))})
                 else:
                     native_rows.append({'text': item['text'], 'kind': 'composition',
-                                        'annotation': '分段 · ' + item['annotation'], 'candidate_kind': 'phrase',
-                                        '_local': {'raw': first['text'], 'index': item['index'], 'start': first['start']}})
+                                        'annotation': '分段 · ' + annotation, 'candidate_kind': 'phrase',
+                                        '_local': {'raw': first['text'], 'index': index, 'start': first['start']}})
             # Merely entering the additive input API must not displace the old
             # first-page pinyin choices. Literal/ambiguous choices follow them.
             rows = native_rows[:5] + rows + native_rows[5:] if len(fragments) == 1 else rows + native_rows
@@ -180,7 +197,17 @@ class Composer:
             rows.append({'text': first['text'], 'kind': 'composition', 'annotation': '分段 · 原文',
                          'end': first['end'], 'units': [], 'candidate_kind': 'phrase'})
         if len(fragments) == 1 and first['kind'] == 'pinyin' and not owner.offset:
-            self.english(rows, first['text'])
+            self.english(rows, first['text'], plans[0])
+        if rust:
+            # Sentences consume the entire remaining input. Phrases consume
+            # an explicit end (1..128) or defer to the fragment decoder (0).
+            rows.append(literal)
+            tags = bytes(255 if row['candidate_kind'] == 'sentence' else row.get('end', 0)
+                         for row in rows)
+            indices = rust.rank((row['text'] for row in rows), tags, owner.config.page_size)
+            if indices is not None:
+                return [rows[i] for i in indices]
+            rows.pop()
         rows.insert(min(len(rows), owner.config.page_size), literal)
         # Text alone is not a duplicate when consumption differs (whole vs prefix).
         seen, distinct = set(), []
@@ -191,8 +218,11 @@ class Composer:
         return distinct[:200]
 
     @staticmethod
-    def pinyin_shape(raw):
+    def pinyin_shape(raw, boundaries=None):
         """'complete' pinyin, 'typing' (complete syllables, then part of one), or None."""
+        if boundaries is not None:
+            complete, typing, _, _ = boundaries
+            return 'complete' if complete else 'typing' if typing else None
         if split(raw) is not None:
             return 'complete'
         for cut in range(len(raw) - 1, max(-1, len(raw) - 7), -1):
@@ -200,7 +230,7 @@ class Composer:
                 return 'typing'
         return None
 
-    def english(self, rows, raw):
+    def english(self, rows, raw, boundaries=None):
         """Put an English word typed as letters among the Chinese candidates.
 
         Input that cannot be pinyin ("hello", "python") puts the word first (second
@@ -212,7 +242,7 @@ class Composer:
         if len(raw) < 3 or not raw.isascii() or not raw.isalpha():
             return
         size = self.owner.config.page_size
-        shape = self.pinyin_shape(raw)
+        shape = self.pinyin_shape(raw, boundaries)
         word = english.lookup(raw)
         if word:
             if shape is None:
@@ -229,7 +259,10 @@ class Composer:
             return
         else:
             places = [1, 2] if len(raw) >= 5 else [size - 1]
-            words = english.corrections(raw, len(places))
+            rust = getattr(self.owner._libime, 'rust', None)
+            words = rust.english_corrections(raw, len(places)) if rust else NotImplemented
+            if words is NotImplemented:
+                words = english.corrections(raw, len(places))
             inside = self.embedded(raw)
             if inside:
                 rows.insert(0, inside)
@@ -239,12 +272,16 @@ class Composer:
                 'units': [], 'candidate_kind': 'sentence'})
 
     @staticmethod
-    def english_pieces(raw, most=3):
+    def english_pieces(raw, most=3, rust=None):
         """raw as complete pinyin and English words ("woyong", "Docker", "bushu"), or None.
 
         Fewest words first, then the most letters in words; no word is pinyin
         itself and two words never touch.
         """
+        if rust:
+            result = rust.english_pieces(raw, most)
+            if result is not NotImplemented:
+                return result
         n = len(raw)
         # pinyin[start]: every end where raw[start:end] is whole syllables.
         pinyin = []
@@ -280,7 +317,7 @@ class Composer:
         """Chinese around English words ("woyongdockerbushu" -> 我用Docker部署), or None."""
         if len(raw) < 6:
             return None
-        pieces = self.english_pieces(raw)
+        pieces = self.english_pieces(raw, rust=getattr(self.owner._libime, 'rust', None))
         if not pieces or len(pieces) == 1:
             return None
         text, units = [], []
@@ -288,11 +325,11 @@ class Composer:
             if word:
                 text.append(piece)
                 continue
-            found = next((r for r in self.decode(piece) if r['full']), None)
+            found = next(self.sentences(piece), None)
             if found is None:
                 return None
             text.append(found['text'])
-            units += self.unit(found['text'], found['reading'])
+            units += self.unit(found['text'], found.get('pinyin'))
         return {'text': ''.join(text), 'kind': 'composition', 'annotation': '拼音与英文',
                 'end': len(self.owner.raw), 'units': units, 'candidate_kind': 'sentence'}
 

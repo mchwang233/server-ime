@@ -1,0 +1,10 @@
+#!/bin/sh
+# From a checkout, run only the standalone Rust build.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+native=$root/rust/target/release/server-ime
+if [ ! -x "$native" ]; then
+    echo "Run ./rust/build.sh first." >&2
+    exit 1
+fi
+exec "$native" "$@"

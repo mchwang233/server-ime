@@ -23,7 +23,9 @@ class Manager:
         self.probe = self.create_session()
 
     def create_session(self):
+        from server_ime.port import Candidate
         session = PlatformSession(config=config.engine_patch(self.settings, self.caps),
+                                  candidate_type=Candidate,
                                   user_data_dir=self.data_dir / 'learning')
         if session.deterministic:
             session.close()
@@ -32,7 +34,10 @@ class Manager:
 
     def create_controller(self, *args):
         from server_ime.product_controller import ProductController
-        return ProductController(*args, settings=self.settings, config_revision=self.revision)
+        controller = ProductController(*args, settings=self.settings, config_revision=self.revision)
+        if type(controller.session) is PlatformSession:
+            controller.display_convert = controller.session.convert_display
+        return controller
 
     def controllers(self):
         return list(self.state_service.controllers.values()) if self.state_service else []
